@@ -108,55 +108,45 @@ async function fetchElevationArray(
 ): Promise<number[]> {
   const total = lats.length;
   const out = new Array<number>(total).fill(Number.NaN);
-  let preferMeteo = false;
+  // Open-Meteo je primarni (zelo hiter za 5–7 paketov po 100 točk), Open-Elevation je rezerva.
+  let useOpenElevation = false;
   let validCount = 0;
   let i = 0;
 
   while (i < total) {
     if (signal?.aborted) throw new Error('Prenos je bil preklican.');
 
-    const size = preferMeteo ? OM_BATCH_SIZE : OE_BATCH_SIZE;
+    const size = useOpenElevation ? OE_BATCH_SIZE : OM_BATCH_SIZE;
     const end = Math.min(total, i + size);
     const sliceLat = lats.slice(i, end);
     const sliceLon = lons.slice(i, end);
 
     let vals: number[] | null = null;
 
-    if (!preferMeteo) {
+    if (!useOpenElevation) {
       try {
-        vals = await fetchOpenElevationBatch(sliceLat, sliceLon, signal);
+        vals = await fetchOpenMeteoBatch(sliceLat, sliceLon, signal);
       } catch (err) {
         if (signal?.aborted) throw err;
-        preferMeteo = true;
+        useOpenElevation = true;
       }
     }
 
     if (!vals) {
-      // Če smo preklopili na Open-Meteo, razbij večji kos na pakete po 100.
-      const subVals: number[] = [];
-      for (let s = 0; s < sliceLat.length; s += OM_BATCH_SIZE) {
-        if (signal?.aborted) throw new Error('Prenos je bil preklican.');
-        const sEnd = Math.min(sliceLat.length, s + OM_BATCH_SIZE);
-        try {
-          const part = await fetchOpenMeteoBatch(
-            sliceLat.slice(s, sEnd),
-            sliceLon.slice(s, sEnd),
-            signal
-          );
-          subVals.push(...part);
-        } catch (err) {
-          if (signal?.aborted) throw err;
-          for (let k = s; k < sEnd; k++) subVals.push(Number.NaN);
-        }
-        if (sEnd < sliceLat.length) await sleep(BATCH_DELAY_MS);
+      try {
+        vals = await fetchOpenElevationBatch(sliceLat, sliceLon, signal);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        vals = null;
       }
-      vals = subVals;
     }
 
-    for (let j = 0; j < vals.length; j++) {
-      if (Number.isFinite(vals[j])) {
-        out[i + j] = vals[j];
-        validCount++;
+    if (vals) {
+      for (let j = 0; j < vals.length; j++) {
+        if (Number.isFinite(vals[j])) {
+          out[i + j] = vals[j];
+          validCount++;
+        }
       }
     }
 
@@ -213,8 +203,8 @@ export async function enrichNodesWithElevation(
   const latSpan = Math.max(0.002, maxLat - minLat);
   const lonSpan = Math.max(0.002, maxLon - minLon);
 
-  // Ciljno ~500–960 mrežnih točk (2–3 hitri POST zahtevki na Open-Elevation).
-  const gridN = totalNodes > 25000 ? 31 : totalNodes > 8000 ? 27 : 23;
+  // Ciljno 484–625 mrežnih točk (samo 5–7 hitrih Open-Meteo paketov po 100, ~2–3 sekunde!).
+  const gridN = totalNodes > 15000 ? 25 : 22;
   const rows = gridN;
   const cols = gridN;
 

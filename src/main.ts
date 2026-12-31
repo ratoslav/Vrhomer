@@ -1322,7 +1322,7 @@ class CyclingComputerApp {
             ${this.wakeLock.isActive() ? '☀ Zaslon ostane buden' : 'Aktiviraj Wake Lock'}
           </button>
         </div>
-        <div class="status-note">Aplikacija ne uporablja surove GPS višine (coords.altitude) za izračun naklona.</div>
+        <div class="status-note">Vrhomer v1.3 · Aplikacija ne uporablja surove GPS višine (coords.altitude) za izračun naklona.</div>
       </div>
     `;
 
