@@ -145,6 +145,7 @@ export class ElevationChart {
     ctx.stroke();
 
     // Oznake prihajajočih odcepov na profilu.
+    let lastPillRight = -Infinity;
     for (const marker of markers) {
       if (marker.distMeters < 0 || marker.distMeters > maxRange) continue;
       const x = toX(marker.distMeters);
@@ -183,19 +184,23 @@ export class ElevationChart {
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // Majhen napis nad odcepom (skrij v kompaktnem načinu)
+      // Majhen napis nad odcepom (skrij v kompaktnem načinu ali če bi se prekrival s prejšnjim)
       if (!compact) {
         const shortLabel = marker.isDescentExit ? 'ODCEP ↓' : 'ODCEP';
         ctx.font = '800 10px Inter, sans-serif';
         const tw = ctx.measureText(shortLabel).width;
-        const bx = Math.max(padLeft + 4, Math.min(width - padRight - tw - 10, x - (tw + 10) / 2));
-        ctx.fillStyle = marker.isDescentExit ? 'rgba(249,115,22,0.92)' : 'rgba(56,189,248,0.92)';
-        ctx.beginPath();
-        ctx.roundRect(bx, 4, tw + 10, 16, 8);
-        ctx.fill();
-        ctx.fillStyle = '#000000';
-        ctx.textAlign = 'left';
-        ctx.fillText(shortLabel, bx + 5, 15.5);
+        const bw = tw + 10;
+        const bx = Math.max(padLeft + 4, Math.min(width - padRight - bw, x - bw / 2));
+        if (bx >= lastPillRight + 6) {
+          ctx.fillStyle = marker.isDescentExit ? 'rgba(249,115,22,0.92)' : 'rgba(56,189,248,0.92)';
+          ctx.beginPath();
+          ctx.roundRect(bx, 4, bw, 16, 8);
+          ctx.fill();
+          ctx.fillStyle = '#000000';
+          ctx.textAlign = 'left';
+          ctx.fillText(shortLabel, bx + 5, 15.5);
+          lastPillRight = bx + bw;
+        }
       }
     }
 
