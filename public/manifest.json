@@ -1,0 +1,20 @@
+{
+  "name": "Vrhomer — Kolesarski računalnik",
+  "short_name": "Vrhomer",
+  "description": "Ultra-čitljiv OLED kolesarski računalnik brez barometra z razvejanimi klanci, uvozom GPX in lokalnim offline cestnim grafom.",
+  "lang": "sl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
