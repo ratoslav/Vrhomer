@@ -19,7 +19,10 @@ import {
   matchPositionToRoute,
 } from './core/climbEngine';
 import { parseGpx } from './core/gpxParser';
-import { fetchSurroundingRoadGraph } from './core/overpass';
+import {
+  fetchSurroundingRoadGraph,
+  type DownloadRadiusKm,
+} from './core/overpass';
 import { enrichNodesWithElevation } from './core/elevation';
 import { calculateCyclingRoute, searchPlaces } from './core/routing';
 import {
@@ -128,7 +131,7 @@ class CyclingComputerApp {
   private lastTickTime = performance.now();
   private lastDrawerRefresh = 0;
 
-  private downloadRadiusKm: 5 | 10 | 20 = 5;
+  private downloadRadiusKm: DownloadRadiusKm = 50;
   private downloadCenterLat = 46.0569; // Ljubljana (privzeto, če GPS ni na voljo)
   private downloadCenterLon = 14.5058;
   private downloadAbort: AbortController | null = null;
@@ -1092,13 +1095,20 @@ class CyclingComputerApp {
       <div class="panel-section">
         <div class="panel-section-title">Izberi radij prenosa</div>
         <div class="seg-group cols-3">
-          ${([5, 10, 20] as const)
+          ${([50, 100, 200] as const)
             .map(
               (r) =>
                 `<button class="seg-btn ${this.downloadRadiusKm === r ? 'active' : ''}" data-radius="${r}" type="button">${r} km</button>`
             )
             .join('')}
         </div>
+        <div class="status-note">${
+          this.downloadRadiusKm === 50
+            ? '50 km: glavne, regionalne in lokalne (tertiary) ceste.'
+            : this.downloadRadiusKm === 100
+              ? '100 km: glavne in regionalne ceste.'
+              : '200 km: glavne cestne povezave.'
+        }</div>
 
         <div class="panel-section-title" style="margin-top:4px">Središčna točka (lat, lon)</div>
         <div class="coord-grid">
@@ -1145,7 +1155,7 @@ class CyclingComputerApp {
 
     drawer.querySelectorAll<HTMLButtonElement>('[data-radius]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.downloadRadiusKm = Number(btn.dataset.radius) as 5 | 10 | 20;
+        this.downloadRadiusKm = Number(btn.dataset.radius) as DownloadRadiusKm;
         this.renderDrawer();
       });
     });
@@ -1322,7 +1332,7 @@ class CyclingComputerApp {
             ${this.wakeLock.isActive() ? '☀ Zaslon ostane buden' : 'Aktiviraj Wake Lock'}
           </button>
         </div>
-        <div class="status-note">Vrhomer v1.3 · Aplikacija ne uporablja surove GPS višine (coords.altitude) za izračun naklona.</div>
+        <div class="status-note">Vrhomer v1.4 · Aplikacija ne uporablja surove GPS višine (coords.altitude) za izračun naklona.</div>
       </div>
     `;
 

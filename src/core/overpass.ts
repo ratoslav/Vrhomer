@@ -19,17 +19,30 @@ interface OverpassResponse {
   elements?: OverpassElement[];
 }
 
+export type DownloadRadiusKm = 50 | 100 | 200;
+
 export async function fetchSurroundingRoadGraph(params: {
   centerLat: number;
   centerLon: number;
-  radiusKm: 5 | 10 | 20;
+  radiusKm: DownloadRadiusKm;
   signal?: AbortSignal;
 }): Promise<SerializedGraph> {
   const radiusMeters = params.radiusKm * 1000;
+
+  // Pri večjih radijih (50 / 100 / 200 km) prilagodimo razred cest, da prenos ostane hiter in stabilen na telefonu.
+  const highwayRegex =
+    params.radiusKm >= 200
+      ? '^(primary)$'
+      : params.radiusKm >= 100
+        ? '^(primary|secondary)$'
+        : '^(primary|secondary|tertiary)$';
+
+  const timeoutSec = params.radiusKm >= 200 ? 90 : params.radiusKm >= 100 ? 65 : 50;
+
   const query = `
-[out:json][timeout:45];
+[out:json][timeout:${timeoutSec}];
 (
-  way["highway"~"^(primary|secondary|tertiary|unclassified|residential|track|cycleway)$"](around:${radiusMeters},${params.centerLat.toFixed(6)},${params.centerLon.toFixed(6)});
+  way["highway"~"${highwayRegex}"](around:${radiusMeters},${params.centerLat.toFixed(6)},${params.centerLon.toFixed(6)});
 );
 out body;
 >;
@@ -102,8 +115,11 @@ out skel qt;
 
   const graphName = `Okolica ${params.radiusKm} km (${params.centerLat.toFixed(3)}, ${params.centerLon.toFixed(3)})`;
 
-  // Za večji radij nekoliko povečaj prag poenostavitve za hitrejše Open-Meteo pakete.
-  const maxSpacingMeters = params.radiusKm >= 20 ? 110 : params.radiusKm >= 10 ? 85 : 65;
+  // Za večji radij prilagodimo poenostavitev odsekov, da graf teče gladko tudi na telefonu.
+  const maxSpacingMeters =
+    params.radiusKm >= 200 ? 280 : params.radiusKm >= 100 ? 200 : 140;
+  const angleThresholdDeg =
+    params.radiusKm >= 200 ? 25 : params.radiusKm >= 100 ? 22 : 18;
 
   return simplifyWaysAndBuildGraph(
     {
@@ -115,6 +131,6 @@ out skel qt;
     },
     rawNodes,
     ways,
-    { maxSpacingMeters, angleThresholdDeg: params.radiusKm >= 20 ? 18 : 14 }
+    { maxSpacingMeters, angleThresholdDeg }
   );
 }
