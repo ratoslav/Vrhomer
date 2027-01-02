@@ -1,11 +1,10 @@
 import type { JunctionMarker, ProfileSample } from '../types';
-import { formatSlNumber, gradeColor } from '../core/geo';
+import { formatDistanceShort, formatSlNumber, gradeColor } from '../core/geo';
 
 /**
- * Visoko-ločljivosten (DPR) Canvas graf višinskega profila za naslednjih 1,5 km.
- * Segmenti so obarvani po težavnosti naklona:
- *   < 4 % zelena | 4–7 % rumena | 7–10 % oranžna | > 10 % rdeča
- * Označena je trenutna pozicija kolesarja in prihajajoči odcepi.
+ * Visoko-ločljivosten (DPR <= 2 za varčevanje z baterijo) Canvas graf višinskega profila
+ * s prilagodljivim razponom (0,5 km / 1,0 km / 1,5 km / 3,0 km / Cel klanec)
+ * in podporo za 2-prstni pinch-zoom neposredno na grafu.
  */
 export class ElevationChart {
   private canvas: HTMLCanvasElement;
@@ -13,28 +12,81 @@ export class ElevationChart {
   private resizeObserver: ResizeObserver;
   private lastProfile: ProfileSample[] = [];
   private lastMarkers: JunctionMarker[] = [];
+  private lastRangeMeters = 1500;
 
-  constructor(canvas: HTMLCanvasElement) {
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private pinchStartDist = 0;
+  private onPinchZoom?: (direction: 'in' | 'out') => void;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    onPinchZoom?: (direction: 'in' | 'out') => void
+  ) {
     this.canvas = canvas;
+    this.onPinchZoom = onPinchZoom;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context ni na voljo.');
     this.ctx = ctx;
 
     this.resizeObserver = new ResizeObserver(() => {
-      this.render(this.lastProfile, this.lastMarkers);
+      this.render(this.lastProfile, this.lastMarkers, this.lastRangeMeters);
     });
     if (canvas.parentElement) {
       this.resizeObserver.observe(canvas.parentElement);
     }
+
+    this.bindPinch();
   }
 
   destroy(): void {
     this.resizeObserver.disconnect();
   }
 
-  render(profile: ProfileSample[], markers: JunctionMarker[]): void {
+  private bindPinch(): void {
+    const el = this.canvas;
+    el.style.touchAction = 'none';
+
+    el.addEventListener('pointerdown', (e) => {
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        this.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      }
+    });
+
+    el.addEventListener('pointermove', (e) => {
+      if (!this.activePointers.has(e.pointerId)) return;
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.activePointers.size === 2 && this.pinchStartDist > 15) {
+        const pts = Array.from(this.activePointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const ratio = dist / this.pinchStartDist;
+        if (ratio > 1.28) {
+          this.pinchStartDist = dist;
+          this.onPinchZoom?.('in');
+        } else if (ratio < 0.78) {
+          this.pinchStartDist = dist;
+          this.onPinchZoom?.('out');
+        }
+      }
+    });
+
+    const end = (e: PointerEvent) => {
+      this.activePointers.delete(e.pointerId);
+      if (this.activePointers.size < 2) this.pinchStartDist = 0;
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  }
+
+  render(
+    profile: ProfileSample[],
+    markers: JunctionMarker[],
+    rangeMeters = 1500
+  ): void {
     this.lastProfile = profile;
     this.lastMarkers = markers;
+    this.lastRangeMeters = Math.max(300, rangeMeters);
 
     const parent = this.canvas.parentElement;
     if (!parent) return;
@@ -42,7 +94,8 @@ export class ElevationChart {
     const width = Math.max(160, Math.floor(parent.clientWidth));
     const height = Math.max(46, Math.floor(parent.clientHeight));
     const compact = height < 95;
-    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    // Omeji DPR na 2 -> enako ostro na telefonu, 2,25x manj GPU pikslov za daljšo baterijo.
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
 
     if (this.canvas.width !== width * dpr || this.canvas.height !== height * dpr) {
       this.canvas.width = width * dpr;
@@ -53,7 +106,6 @@ export class ElevationChart {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    // Ozadje OLED
     ctx.fillStyle = '#050608';
     ctx.fillRect(0, 0, width, height);
 
@@ -63,7 +115,7 @@ export class ElevationChart {
     const padBottom = compact ? 6 : 26;
     const plotW = width - padLeft - padRight;
     const plotH = height - padTop - padBottom;
-    const maxRange = 1500; // fiksno okno 1,5 km
+    const maxRange = this.lastRangeMeters;
 
     if (profile.length < 2) {
       ctx.fillStyle = '#6b7280';
@@ -80,22 +132,23 @@ export class ElevationChart {
       if (s.ele > maxEle) maxEle = s.ele;
     }
     const rawSpan = maxEle - minEle;
-    // Zagotovi vsaj 40 m vertikalnega razpona, da ravnina ne izgleda kot gora.
-    const targetSpan = Math.max(40, rawSpan * 1.28);
+    const targetSpan = Math.max(36, rawSpan * 1.28);
     const midEle = (minEle + maxEle) * 0.5;
     const yMin = midEle - targetSpan * 0.52;
     const yMax = midEle + targetSpan * 0.48;
 
-    const toX = (dist: number) => padLeft + (Math.min(maxRange, dist) / maxRange) * plotW;
-    const toY = (ele: number) => padTop + (1 - (ele - yMin) / (yMax - yMin)) * plotH;
+    const toX = (dist: number) =>
+      padLeft + (Math.min(maxRange, dist) / maxRange) * plotW;
+    const toY = (ele: number) =>
+      padTop + (1 - (ele - yMin) / (yMax - yMin)) * plotH;
 
-    // Subtilna mreža razdalje (0,5 km | 1,0 km | 1,5 km)
+    // Subtilna mreža razdalje (3 enakomerne delitve glede na izbran zoom profila)
     ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 1;
     ctx.setLineDash([3, 5]);
-    const xTicks = [0, 500, 1000, 1500];
-    for (const tick of xTicks) {
-      const x = toX(tick);
+    const tickFractions = [0, 1 / 3, 2 / 3, 1];
+    for (const frac of tickFractions) {
+      const x = toX(maxRange * frac);
       ctx.beginPath();
       ctx.moveTo(x, padTop);
       ctx.lineTo(x, padTop + plotH);
@@ -103,7 +156,6 @@ export class ElevationChart {
     }
     ctx.setLineDash([]);
 
-    // Nariši zapolnjene segmente po barvi naklona.
     const baseY = padTop + plotH;
     for (let i = 0; i < profile.length - 1; i++) {
       const a = profile[i];
@@ -130,7 +182,6 @@ export class ElevationChart {
       ctx.fill();
     }
 
-    // Ostra zgornja črta za vrhunsko čitljivost na soncu.
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 2.6;
     ctx.lineJoin = 'round';
@@ -144,16 +195,18 @@ export class ElevationChart {
     });
     ctx.stroke();
 
-    // Oznake prihajajočih odcepov na profilu.
+    // Oznake prihajajočih odcepov na profilu
     let lastPillRight = -Infinity;
     for (const marker of markers) {
       if (marker.distMeters < 0 || marker.distMeters > maxRange) continue;
       const x = toX(marker.distMeters);
 
-      // Najdi višino na krivulji za ta odcep.
       let eleAtMarker = profile[0].ele;
       for (let i = 0; i < profile.length - 1; i++) {
-        if (profile[i].distMeters <= marker.distMeters && profile[i + 1].distMeters >= marker.distMeters) {
+        if (
+          profile[i].distMeters <= marker.distMeters &&
+          profile[i + 1].distMeters >= marker.distMeters
+        ) {
           const span = Math.max(1e-6, profile[i + 1].distMeters - profile[i].distMeters);
           const t = (marker.distMeters - profile[i].distMeters) / span;
           eleAtMarker = profile[i].ele + (profile[i + 1].ele - profile[i].ele) * t;
@@ -171,7 +224,6 @@ export class ElevationChart {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Diamantna oznaka na krivulji
       ctx.fillStyle = marker.isDescentExit ? '#f97316' : '#38bdf8';
       ctx.beginPath();
       ctx.moveTo(x, y - 6);
@@ -184,7 +236,6 @@ export class ElevationChart {
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // Majhen napis nad odcepom (skrij v kompaktnem načinu ali če bi se prekrival s prejšnjim)
       if (!compact) {
         const shortLabel = marker.isDescentExit ? 'ODCEP ↓' : 'ODCEP';
         ctx.font = '800 10px Inter, sans-serif';
@@ -192,7 +243,9 @@ export class ElevationChart {
         const bw = tw + 10;
         const bx = Math.max(padLeft + 4, Math.min(width - padRight - bw, x - bw / 2));
         if (bx >= lastPillRight + 6) {
-          ctx.fillStyle = marker.isDescentExit ? 'rgba(249,115,22,0.92)' : 'rgba(56,189,248,0.92)';
+          ctx.fillStyle = marker.isDescentExit
+            ? 'rgba(249,115,22,0.92)'
+            : 'rgba(56,189,248,0.92)';
           ctx.beginPath();
           ctx.roundRect(bx, 4, bw, 16, 8);
           ctx.fill();
@@ -204,7 +257,7 @@ export class ElevationChart {
       }
     }
 
-    // Oznaka trenutne pozicije (levo na krivulji).
+    // Trenutna pozicija levo na krivulji
     const currX = toX(0);
     const currY = toY(profile[0].ele);
     const currColor = gradeColor(profile[0].gradePct);
@@ -227,26 +280,29 @@ export class ElevationChart {
     ctx.fill();
 
     if (!compact) {
-      // Spodnje osi razdalje
       ctx.fillStyle = '#9ca3af';
       ctx.font = '700 11px Inter, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.fillText('0 m', toX(0) - 2, height - 8);
-      ctx.textAlign = 'center';
-      ctx.fillText('0,5 km', toX(500), height - 8);
-      ctx.textAlign = 'center';
-      ctx.fillText('1,0 km', toX(1000), height - 8);
-      ctx.textAlign = 'right';
-      ctx.fillText('1,5 km', toX(1500), height - 8);
+      const fmtTick = (meters: number) =>
+        meters === 0
+          ? '0 m'
+          : meters >= 1000
+            ? `${formatSlNumber(meters / 1000, 1)} km`
+            : formatDistanceShort(meters);
 
-      // Višinski oznaki (min / max v oknu)
+      ctx.textAlign = 'left';
+      ctx.fillText(fmtTick(0), toX(0) - 2, height - 8);
+      ctx.textAlign = 'center';
+      ctx.fillText(fmtTick(maxRange / 3), toX(maxRange / 3), height - 8);
+      ctx.fillText(fmtTick((maxRange * 2) / 3), toX((maxRange * 2) / 3), height - 8);
+      ctx.textAlign = 'right';
+      ctx.fillText(fmtTick(maxRange), toX(maxRange), height - 8);
+
       ctx.fillStyle = 'rgba(255,255,255,0.68)';
       ctx.font = '700 10px Inter, sans-serif';
       ctx.textAlign = 'right';
       ctx.fillText(`${Math.round(maxEle)} m`, width - padRight - 2, padTop + 10);
       ctx.fillText(`${Math.round(minEle)} m`, width - padRight - 2, baseY - 5);
 
-      // Trenutna višina ob piki (s temnim obrobom za čitljivost čez krivuljo)
       ctx.font = '700 10px Inter, sans-serif';
       ctx.textAlign = 'left';
       const currEleLabel = `${formatSlNumber(profile[0].ele, 0)} m`;

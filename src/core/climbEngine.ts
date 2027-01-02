@@ -9,6 +9,7 @@ import type {
   MatchInfo,
   NavInstruction,
   NavTurnType,
+  ProfileRangeMode,
   ProfileSample,
   RoadGraph,
   RouteOverlayPoint,
@@ -24,12 +25,14 @@ import {
   lerp,
   projectPointToSegment,
   signedTurnDeg,
+  smoothElevationsByDistance,
 } from './geo';
 import { queryNearbyEdges } from './graph';
 
-const LOOKAHEAD_METERS = 1500;
-const PROFILE_STEP_METERS = 25;
+const DEFAULT_LOOKAHEAD_METERS = 1500;
 const CURRENT_GRADE_WINDOW = 50;
+const ROAD_SMOOTH_WINDOW_METERS = 75;
+const MIN_CLIMB_GAIN_DISPLAY_M = 20;
 const MAX_SUMMIT_SCAN_METERS = 25000;
 
 // Pragova za potrditev DEJANSKEGA vrha klanca (ClimbPro slog):
@@ -434,9 +437,22 @@ function computeWindowGrade(
   return clamp(((e1 - e0) / span) * 100, -25, 28);
 }
 
+function resolveProfileRangeMeters(
+  mode: ProfileRangeMode,
+  summitDistMeters: number
+): number {
+  if (mode === 'summit') {
+    if (summitDistMeters >= 200) {
+      return clamp(Math.ceil(summitDistMeters / 100) * 100, 500, 15000);
+    }
+    return DEFAULT_LOOKAHEAD_METERS;
+  }
+  return mode;
+}
+
 function buildLookaheadProfile(
   combinedPoints: PathPoint[],
-  lookaheadMeters = LOOKAHEAD_METERS
+  lookaheadMeters = DEFAULT_LOOKAHEAD_METERS
 ): ProfileSample[] {
   const maxForward = combinedPoints[combinedPoints.length - 1]?.dist ?? 0;
   const limit = Math.min(lookaheadMeters, maxForward);
@@ -446,8 +462,10 @@ function buildLookaheadProfile(
     ];
   }
 
+  // Prilagodi korak vzorčenja, da ima graf vedno ~55–75 gladkih točk ne glede na zoom.
+  const step = Math.max(15, Math.round(limit / 64));
   const samples: ProfileSample[] = [];
-  for (let d = 0; d <= limit; d += PROFILE_STEP_METERS) {
+  for (let d = 0; d <= limit; d += step) {
     samples.push({
       distMeters: d,
       ele: interpolateEle(combinedPoints, d),
@@ -646,7 +664,7 @@ function summarizeBranchOption(
   let currBearing = edge.bearing;
   const seen = new Set<string>([edge.id]);
 
-  while (currDist < 8000) {
+  while (currDist < 3500) {
     const nextOpts = getForwardOptions(graph, currNodeId, currPrevId, currBearing)
       .filter((e) => !seen.has(e.id));
     if (nextOpts.length === 0) break;
@@ -790,8 +808,12 @@ function resolveLockedSummit(
     lockRef.current = null;
   }
 
-  // Če smo na pravem vzponu (vsaj 25 m višincev in ≥ 120 m do vrha), zakleni nov vrh.
-  if (!fresh.isDescent && fresh.remainingGain >= 25 && fresh.remainingDist >= 120) {
+  // Če smo na pravem vzponu (vsaj 20 m višincev in ≥ 120 m do vrha), zakleni nov vrh.
+  if (
+    !fresh.isDescent &&
+    fresh.remainingGain >= MIN_CLIMB_GAIN_DISPLAY_M &&
+    fresh.remainingDist >= 120
+  ) {
     const coord = interpolateCoordAtDist(forwardPoints, fresh.remainingDist);
     lockRef.current = {
       lat: coord.lat,
@@ -806,14 +828,19 @@ function resolveLockedSummit(
     };
   }
 
+  // Pod pragom 20 m višincev ne prikazuj lažnih mini-klancev na ravnini!
+  if (fresh.remainingGain < MIN_CLIMB_GAIN_DISPLAY_M) {
+    return { remainingDist: 0, remainingGain: 0, summitPoint: null };
+  }
+
   const fallbackCoord =
-    fresh.remainingDist >= 40 && fresh.remainingGain >= 15
+    fresh.remainingDist >= 40
       ? interpolateCoordAtDist(forwardPoints, fresh.remainingDist)
       : null;
 
   return {
-    remainingDist: fresh.isDescent && fresh.remainingGain < 15 ? 0 : fresh.remainingDist,
-    remainingGain: fresh.isDescent && fresh.remainingGain < 15 ? 0 : fresh.remainingGain,
+    remainingDist: fresh.isDescent ? 0 : fresh.remainingDist,
+    remainingGain: fresh.isDescent ? 0 : fresh.remainingGain,
     summitPoint: fallbackCoord,
   };
 }
@@ -826,6 +853,7 @@ export function evaluateGraphPosition(
     headingDeg: number | null;
     speedKmh: number;
     preferredEdgeId?: string;
+    profileRange?: ProfileRangeMode;
     summitLockRef: { current: SummitLockState | null };
   }
 ): ClimbSnapshot | null {
@@ -844,93 +872,131 @@ export function evaluateGraphPosition(
   const backward = traceBackward(graph, edge, match.t, 150);
   const forward = traceForward(graph, edge, match.t, MAX_SUMMIT_SCAN_METERS);
 
-  const combined: PathPoint[] = [
+  const rawCombined: PathPoint[] = [
     ...backward.slice(0, -1),
     ...forward.points,
   ];
 
+  // 75 m dvoprehodno glajenje višine vzdolž ceste (odpravi kratke špice tudi v Prosti vožnji!).
+  const dists = rawCombined.map((p) => p.dist);
+  const rawEles = rawCombined.map((p) => p.ele);
+  const smoothedEles = smoothElevationsByDistance(
+    dists,
+    rawEles,
+    ROAD_SMOOTH_WINDOW_METERS
+  );
+  const combined: PathPoint[] = rawCombined.map((p, i) => ({
+    ...p,
+    ele: smoothedEles[i],
+  }));
+  const smoothForward = combined.slice(backward.length - 1);
+  const smoothedCurrentEle = interpolateEle(combined, 0);
+
   const currentGradePct = computeWindowGrade(combined, 0, CURRENT_GRADE_WINDOW);
-  const profile = buildLookaheadProfile(combined, LOOKAHEAD_METERS);
-  const freshSummit = findSummitAlongPath(forward.points, 0);
+  const freshSummit = findSummitAlongPath(smoothForward, 0);
   const locked = resolveLockedSummit(
-    forward.points,
-    match.ele,
+    smoothForward,
+    smoothedCurrentEle,
     freshSummit,
     params.summitLockRef
   );
 
+  const profileRangeMeters = resolveProfileRangeMeters(
+    params.profileRange ?? 1500,
+    locked.remainingDist
+  );
+  const profile = buildLookaheadProfile(combined, profileRangeMeters);
+
   let status: ClimbSnapshot['status'] = 'flat';
-  if (currentGradePct >= 2.0 || (locked.remainingGain >= 20 && currentGradePct > -0.5)) {
+  if (
+    locked.remainingGain >= MIN_CLIMB_GAIN_DISPLAY_M &&
+    (currentGradePct >= 2.0 || currentGradePct > -0.5)
+  ) {
     status = 'climb';
-  } else if (currentGradePct <= -1.8) {
+  } else if (currentGradePct >= 3.0) {
+    status = 'climb';
+  } else if (currentGradePct <= -2.2) {
     status = 'descent';
   }
 
-  // Prihajajoči odcepi znotraj 1,5 km + izris alternativnih vej.
+  // Varčna analiza odcepov: podrobno izračunaj le prva 2 najbližja odcepa (prihrani ~80 % CPU!).
   let upcomingJunction: UpcomingJunction | null = null;
   const junctionMarkers: JunctionMarker[] = [];
   const branchOverlays: BranchOverlay[] = [];
+  let detailedCount = 0;
 
   for (const j of forward.junctions) {
-    if (j.dist > LOOKAHEAD_METERS + 300) break;
+    if (j.dist > Math.max(profileRangeMeters, DEFAULT_LOOKAHEAD_METERS)) break;
     if (j.dist < 2) continue;
 
-    const mainOpt = summarizeBranchOption(
-      graph,
-      j.nodeId,
-      j.arrivingBearing,
-      j.selectedEdge,
-      true
-    );
-    const altOpts = j.otherEdges.map((alt) =>
-      summarizeBranchOption(graph, j.nodeId, j.arrivingBearing, alt, false)
-    );
+    if (detailedCount < 2) {
+      detailedCount++;
+      const mainOpt = summarizeBranchOption(
+        graph,
+        j.nodeId,
+        j.arrivingBearing,
+        j.selectedEdge,
+        true
+      );
+      const altOpts = j.otherEdges
+        .slice(0, 2)
+        .map((alt) =>
+          summarizeBranchOption(graph, j.nodeId, j.arrivingBearing, alt, false)
+        );
 
-    for (let i = 0; i < j.otherEdges.length; i++) {
-      const coords = traceBranchCoords(graph, j.nodeId, j.otherEdges[i], 1300);
-      if (coords.length >= 2) {
-        branchOverlays.push({
-          coords,
-          isDescent: altOpts[i]?.isDescent ?? false,
-          label: altOpts[i]?.label ?? 'Odcep',
+      for (let i = 0; i < altOpts.length; i++) {
+        const coords = traceBranchCoords(graph, j.nodeId, j.otherEdges[i], 900);
+        if (coords.length >= 2) {
+          branchOverlays.push({
+            coords,
+            isDescent: altOpts[i]?.isDescent ?? false,
+            label: altOpts[i]?.label ?? 'Odcep',
+          });
+        }
+      }
+
+      const primaryAlt = altOpts[0];
+      const hasDescentAlt = altOpts.some((a) => a.isDescent);
+
+      if (j.dist <= profileRangeMeters) {
+        junctionMarkers.push({
+          distMeters: j.dist,
+          nodeId: j.nodeId,
+          label: primaryAlt ? primaryAlt.label : 'Odcep',
+          isDescentExit: hasDescentAlt,
         });
       }
-    }
 
-    if (j.dist > LOOKAHEAD_METERS) continue;
+      if (!upcomingJunction && primaryAlt && j.dist <= DEFAULT_LOOKAHEAD_METERS) {
+        const turnPrefix =
+          primaryAlt.turnDirection === 'right'
+            ? 'Desno'
+            : primaryAlt.turnDirection === 'left'
+              ? 'Levo'
+              : 'Naravnost';
+        const warningText = primaryAlt.isDescent
+          ? `${turnPrefix}: izhod v spust po ${formatDistanceShort(j.dist)} (${formatSlNumber(primaryAlt.previewGradePct, 1)} %)`
+          : `${turnPrefix}: ${primaryAlt.summary} čez ${formatDistanceShort(j.dist)}`;
 
-    const primaryAlt = altOpts[0];
-    const hasDescentAlt = altOpts.some((a) => a.isDescent);
-
-    junctionMarkers.push({
-      distMeters: j.dist,
-      nodeId: j.nodeId,
-      label: primaryAlt ? primaryAlt.label : 'Odcep',
-      isDescentExit: hasDescentAlt,
-    });
-
-    if (!upcomingJunction && primaryAlt) {
-      const turnPrefix =
-        primaryAlt.turnDirection === 'right'
-          ? 'Desno'
-          : primaryAlt.turnDirection === 'left'
-            ? 'Levo'
-            : 'Naravnost';
-      const warningText = primaryAlt.isDescent
-        ? `${turnPrefix}: izhod v spust po ${formatDistanceShort(j.dist)} (${formatSlNumber(primaryAlt.previewGradePct, 1)} %)`
-        : `${turnPrefix}: ${primaryAlt.summary} čez ${formatDistanceShort(j.dist)}`;
-
-      upcomingJunction = {
+        upcomingJunction = {
+          nodeId: j.nodeId,
+          distanceMeters: j.dist,
+          mainOption: mainOpt,
+          altOptions: altOpts,
+          warningText,
+        };
+      }
+    } else if (j.dist <= profileRangeMeters && junctionMarkers.length < 5) {
+      junctionMarkers.push({
+        distMeters: j.dist,
         nodeId: j.nodeId,
-        distanceMeters: j.dist,
-        mainOption: mainOpt,
-        altOptions: altOpts,
-        warningText,
-      };
+        label: 'Odcep',
+        isDescentExit: false,
+      });
     }
   }
 
-  // Izriši CELOTNO barvno linijo do DEJANSKEGA vrha klanca (ne odrezano pri 2,6 km!).
+  // Izriši CELOTNO barvno linijo do DEJANSKEGA vrha klanca (ali vsaj 2,2 km naprej).
   const overlayLimit = Math.min(
     MAX_SUMMIT_SCAN_METERS,
     Math.max(2200, locked.remainingDist + 200)
@@ -965,8 +1031,13 @@ export function evaluateGraphPosition(
       isJunction: true,
     };
   } else {
-    nextTurn = detectNextTurnAlongPath(forward.points, 0, LOOKAHEAD_METERS, 42);
-    if (!nextTurn && locked.remainingDist > 20 && locked.remainingGain >= 20) {
+    nextTurn = detectNextTurnAlongPath(
+      smoothForward,
+      0,
+      DEFAULT_LOOKAHEAD_METERS,
+      42
+    );
+    if (!nextTurn && locked.remainingDist > 20 && locked.remainingGain >= MIN_CLIMB_GAIN_DISPLAY_M) {
       nextTurn = {
         type: 'summit',
         distanceMeters: locked.remainingDist,
@@ -977,8 +1048,8 @@ export function evaluateGraphPosition(
       nextTurn = {
         type: 'straight',
         distanceMeters: Math.min(
-          LOOKAHEAD_METERS,
-          forward.points[forward.points.length - 1]?.dist ?? 0
+          DEFAULT_LOOKAHEAD_METERS,
+          smoothForward[smoothForward.length - 1]?.dist ?? 0
         ),
         title: 'Sledi poti',
         subtitle: edge.name || graph.name,
@@ -991,13 +1062,14 @@ export function evaluateGraphPosition(
     status,
     lat: match.lat,
     lon: match.lon,
-    ele: match.ele,
+    ele: smoothedCurrentEle,
     headingDeg: match.headingDeg,
     speedKmh: params.speedKmh,
     currentGradePct,
     remainingDistMeters: locked.remainingDist,
     remainingGainMeters: locked.remainingGain,
     profile,
+    profileRangeMeters,
     junctionMarkers,
     upcomingJunction,
     nextTurn,
@@ -1038,7 +1110,8 @@ export function matchPositionToRoute(
 export function evaluateGpxPosition(
   route: GpxRoute,
   distanceMeters: number,
-  speedKmh: number
+  speedKmh: number,
+  profileRange: ProfileRangeMode = 1500
 ): ClimbSnapshot {
   const d = clamp(distanceMeters, 0, route.totalDist);
   const pts = route.points;
@@ -1085,23 +1158,6 @@ export function evaluateGpxPosition(
 
   const currentGradePct = gradeAtRoute(d);
 
-  const limit = Math.min(LOOKAHEAD_METERS, route.totalDist - d);
-  const profile: ProfileSample[] = [];
-  for (let offset = 0; offset <= limit; offset += PROFILE_STEP_METERS) {
-    profile.push({
-      distMeters: offset,
-      ele: sampleEleAtRoute(d + offset),
-      gradePct: gradeAtRoute(d + offset),
-    });
-  }
-  if (profile.length === 0 || profile[profile.length - 1].distMeters < Math.max(0, limit - 1)) {
-    profile.push({
-      distMeters: Math.max(0, limit),
-      ele: sampleEleAtRoute(d + Math.max(0, limit)),
-      gradePct: gradeAtRoute(d + Math.max(0, limit)),
-    });
-  }
-
   const activeClimb = route.climbs.find(
     (c) => d >= c.startDist - 30 && d <= c.endDist + 20
   );
@@ -1120,12 +1176,34 @@ export function evaluateGpxPosition(
     remainingDistMeters = Math.max(0, activeClimb.endDist - d);
     remainingGainMeters = Math.max(0, activeClimb.endEle - ele);
   } else {
-    if (currentGradePct >= 2.0) status = 'climb';
-    else if (currentGradePct <= -1.8) status = 'descent';
+    if (currentGradePct >= 3.0) status = 'climb';
+    else if (currentGradePct <= -2.2) status = 'descent';
 
-    if (nextClimb && nextClimb.startDist - d <= 1500) {
+    if (nextClimb && nextClimb.startDist - d <= DEFAULT_LOOKAHEAD_METERS) {
       climbName = `Naslednji klanec čez ${formatDistanceShort(nextClimb.startDist - d)}`;
     }
+  }
+
+  const profileRangeMeters = resolveProfileRangeMeters(
+    profileRange,
+    remainingDistMeters
+  );
+  const limit = Math.min(profileRangeMeters, route.totalDist - d);
+  const step = Math.max(15, Math.round(Math.max(100, limit) / 64));
+  const profile: ProfileSample[] = [];
+  for (let offset = 0; offset <= limit; offset += step) {
+    profile.push({
+      distMeters: offset,
+      ele: sampleEleAtRoute(d + offset),
+      gradePct: gradeAtRoute(d + offset),
+    });
+  }
+  if (profile.length === 0 || profile[profile.length - 1].distMeters < Math.max(0, limit - 1)) {
+    profile.push({
+      distMeters: Math.max(0, limit),
+      ele: sampleEleAtRoute(d + Math.max(0, limit)),
+      gradePct: gradeAtRoute(d + Math.max(0, limit)),
+    });
   }
 
   // Izriši celoten aktivni klanec do DEJANSKEGA vrha (ali vsaj 4 km poti naprej)!
@@ -1173,14 +1251,14 @@ export function evaluateGpxPosition(
 
   if (!nextTurn) {
     const gpxForwardPts: PathPoint[] = pts
-      .filter((p) => p.dist >= d && p.dist <= d + LOOKAHEAD_METERS + 100)
+      .filter((p) => p.dist >= d && p.dist <= d + DEFAULT_LOOKAHEAD_METERS + 100)
       .map((p) => ({
         dist: p.dist - d,
         ele: p.ele,
         lat: p.lat,
         lon: p.lon,
       }));
-    nextTurn = detectNextTurnAlongPath(gpxForwardPts, 0, LOOKAHEAD_METERS, 36);
+    nextTurn = detectNextTurnAlongPath(gpxForwardPts, 0, DEFAULT_LOOKAHEAD_METERS, 36);
   }
 
   let summitPoint: GeoPoint | null = null;
@@ -1197,7 +1275,7 @@ export function evaluateGpxPosition(
         title: `Vrh (${activeClimb.name})`,
         subtitle: `+${Math.round(remainingGainMeters)} m do vrha`,
       };
-    } else if (nextClimb && nextClimb.startDist - d <= LOOKAHEAD_METERS) {
+    } else if (nextClimb && nextClimb.startDist - d <= DEFAULT_LOOKAHEAD_METERS) {
       nextTurn = {
         type: 'straight',
         distanceMeters: nextClimb.startDist - d,
@@ -1226,6 +1304,7 @@ export function evaluateGpxPosition(
     remainingDistMeters,
     remainingGainMeters,
     profile,
+    profileRangeMeters,
     junctionMarkers: [],
     upcomingJunction: null,
     nextTurn,

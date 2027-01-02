@@ -8,6 +8,7 @@ import type {
   MapLayout,
   NavInstruction,
   NavTurnType,
+  ProfileRangeMode,
   RoadGraph,
   TileCacheStats,
 } from '../types';
@@ -25,7 +26,18 @@ export interface HudCallbacks {
   onTabSelect: (panel: ActivePanel) => void;
   onCycleMapLayout: () => void;
   onToggleHeadingUp: () => void;
+  onMapZoomChange: (zoom: number) => void;
+  onProfileZoomStep: (direction: 'in' | 'out') => void;
+  onProfileCycle: () => void;
 }
+
+const PROFILE_RANGE_LABELS: Record<string, string> = {
+  '500': '500 m',
+  '1000': '1,0 km',
+  '1500': '1,5 km',
+  '3000': '3,0 km',
+  summit: 'Cel klanec',
+};
 
 const MAP_LAYOUT_LABELS: Record<MapLayout, string> = {
   off: 'Brez',
@@ -86,6 +98,8 @@ export class HudView {
     gradeVal: HTMLElement;
     remDistVal: HTMLElement;
     remGainVal: HTMLElement;
+    profileTitle: HTMLElement;
+    profileRangePill: HTMLButtonElement;
     contextCard: HTMLElement;
     drawerBackdrop: HTMLElement;
     drawer: HTMLElement;
@@ -193,7 +207,7 @@ export class HudView {
 
           <section class="chart-section">
             <div class="chart-header">
-              <span>Profil naslednjih 1,5 km</span>
+              <span id="profile-title">Profil naslednjih 1,5 km</span>
               <div class="chart-legend">
                 <span class="legend-chip"><span class="legend-swatch" style="background:#22c55e"></span>&lt;4%</span>
                 <span class="legend-chip"><span class="legend-swatch" style="background:#eab308"></span>4–7%</span>
@@ -203,6 +217,11 @@ export class HudView {
             </div>
             <div class="chart-canvas-wrap">
               <canvas id="elevation-canvas" class="chart-canvas"></canvas>
+              <div class="profile-zoom-bar" aria-label="Povečava profila vzpona">
+                <button class="pz-btn" id="pz-in" type="button" title="Povečaj profil (manjši razpon)">+</button>
+                <button class="pz-label" id="pz-label" type="button" title="Preklopi razpon profila">1,5 km</button>
+                <button class="pz-btn" id="pz-out" type="button" title="Pomanjšaj profil (večji razpon)">−</button>
+              </div>
             </div>
           </section>
 
@@ -239,12 +258,19 @@ export class HudView {
     `;
 
     const eleCanvas = this.root.querySelector<HTMLCanvasElement>('#elevation-canvas')!;
-    this.chart = new ElevationChart(eleCanvas);
+    this.chart = new ElevationChart(eleCanvas, (dir) => {
+      this.callbacks.onProfileZoomStep(dir);
+    });
 
     const recenterBtn = this.root.querySelector<HTMLButtonElement>('#map-recenter-btn')!;
     const mapCanvas = this.root.querySelector<HTMLCanvasElement>('#map-canvas')!;
-    this.mapView = new MapView(mapCanvas, (isFreePan) => {
-      recenterBtn.hidden = !isFreePan;
+    this.mapView = new MapView(mapCanvas, {
+      onFreePanChange: (isFreePan) => {
+        recenterBtn.hidden = !isFreePan;
+      },
+      onZoomChange: (zoom) => {
+        this.callbacks.onMapZoomChange(zoom);
+      },
     });
 
     this.els = {
@@ -272,6 +298,8 @@ export class HudView {
       gradeVal: this.root.querySelector('#val-grade')!,
       remDistVal: this.root.querySelector('#val-rem-dist')!,
       remGainVal: this.root.querySelector('#val-rem-gain')!,
+      profileTitle: this.root.querySelector('#profile-title')!,
+      profileRangePill: this.root.querySelector('#pz-label')!,
       contextCard: this.root.querySelector('#context-card')!,
       drawerBackdrop: this.root.querySelector('#drawer-backdrop')!,
       drawer: this.root.querySelector('#drawer')!,
@@ -306,6 +334,27 @@ export class HudView {
     this.els.mapHeadingBtn.addEventListener('click', () => {
       this.callbacks.onToggleHeadingUp();
     });
+
+    this.root
+      .querySelector<HTMLButtonElement>('#pz-in')
+      ?.addEventListener('click', () => this.callbacks.onProfileZoomStep('in'));
+    this.root
+      .querySelector<HTMLButtonElement>('#pz-out')
+      ?.addEventListener('click', () => this.callbacks.onProfileZoomStep('out'));
+    this.els.profileRangePill.addEventListener('click', () => {
+      this.callbacks.onProfileCycle();
+    });
+  }
+
+  setMapZoom(zoom: number): void {
+    this.mapView.setZoom(zoom, false);
+  }
+
+  setProfileRangeLabel(mode: ProfileRangeMode): void {
+    const label = PROFILE_RANGE_LABELS[String(mode)] ?? '1,5 km';
+    this.els.profileRangePill.textContent = label;
+    this.els.profileTitle.textContent =
+      mode === 'summit' ? 'Profil do vrha klanca' : `Profil naslednjih ${label}`;
   }
 
   getDrawerElement(): HTMLElement {
@@ -442,8 +491,12 @@ export class HudView {
     this.els.remDistVal.textContent = formatDistanceKm(snap?.remainingDistMeters ?? 0);
     this.els.remGainVal.textContent = `+${Math.round(snap?.remainingGainMeters ?? 0)}`;
 
-    // 1,5 km višinski graf
-    this.chart.render(snap?.profile ?? [], snap?.junctionMarkers ?? []);
+    // Višinski graf s prilagodljivim razponom (zoom profila)
+    this.chart.render(
+      snap?.profile ?? [],
+      snap?.junctionMarkers ?? [],
+      snap?.profileRangeMeters ?? 1500
+    );
 
     // Kontekstna spodnja kartica
     this.renderContextCard(snap, opts.hasGpsFix, opts.tileStats);

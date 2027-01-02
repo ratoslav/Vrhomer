@@ -10,6 +10,7 @@ import type {
   MapBaseStyle,
   MapLayout,
   PlaceResult,
+  ProfileRangeMode,
   RoadGraph,
   RouteProfile,
   TileCacheStats,
@@ -26,11 +27,18 @@ import { RoadTileManager } from './core/tileManager';
 import { GpsTracker, type GpsFix } from './core/gpsTracker';
 import { HeartRateManager } from './core/heartRate';
 import { WakeLockManager } from './core/wakeLock';
-import { formatDistanceShort, formatSlNumber } from './core/geo';
+import {
+  formatDistanceShort,
+  formatSlNumber,
+  haversineMeters,
+  headingDiffDeg,
+} from './core/geo';
 import { HudView } from './ui/hud';
 
 const SETTINGS_KEY = 'vrhomer-settings-v2';
 const LAST_POS_KEY = 'vrhomer-last-gps-v1';
+
+const PROFILE_RANGE_ORDER: ProfileRangeMode[] = [500, 1000, 1500, 3000, 'summit'];
 
 const MAP_LAYOUT_ORDER: MapLayout[] = ['off', 'top', 'split', 'full'];
 const MAP_LAYOUT_NAMES: Record<MapLayout, string> = {
@@ -63,6 +71,14 @@ function loadSettings(): AppSettings {
           parsed.mapBaseStyle === 'osm-dark'
             ? parsed.mapBaseStyle
             : 'cyclosm',
+        mapZoom:
+          typeof parsed.mapZoom === 'number' && parsed.mapZoom >= 11.5 && parsed.mapZoom <= 18
+            ? parsed.mapZoom
+            : 15.0,
+        profileRange:
+          parsed.profileRange && PROFILE_RANGE_ORDER.includes(parsed.profileRange)
+            ? parsed.profileRange
+            : 1500,
         navEnabled: typeof parsed.navEnabled === 'boolean' ? parsed.navEnabled : true,
         mapHeadingUp:
           typeof parsed.mapHeadingUp === 'boolean' ? parsed.mapHeadingUp : true,
@@ -89,6 +105,8 @@ function loadSettings(): AppSettings {
     autoWakeLock: true,
     mapLayout: 'split',
     mapBaseStyle: 'cyclosm',
+    mapZoom: 15.0,
+    profileRange: 1500,
     navEnabled: true,
     mapHeadingUp: true,
     mapTilesEnabled: true,
@@ -162,6 +180,8 @@ class CyclingComputerApp {
   private hud: HudView;
 
   private lastGpsFix: GpsFix | null = null;
+  private lastEvaluatedFix: GpsFix | null = null;
+  private lastEvaluatedAtMs = 0;
   private lastKnownPos: GeoPoint = loadLastKnownPos();
   private lastMatchedEdgeId: string | undefined;
   private summitLockRef: { current: SummitLockState | null } = { current: null };
@@ -241,6 +261,25 @@ class CyclingComputerApp {
           this.routeStartQuery = 'Moja GPS lokacija';
         }
 
+        const nowMs = Date.now();
+        // Varčevanje z baterijo pri mirovanju: če se nismo premaknili za ≥ 2 m in smer ni spremenjena, preskoči težek izračun.
+        if (!firstFix && this.lastEvaluatedFix && nowMs - this.lastEvaluatedAtMs < 4000) {
+          const movedM = haversineMeters(
+            { lat: this.lastEvaluatedFix.lat, lon: this.lastEvaluatedFix.lon },
+            { lat: fix.lat, lon: fix.lon }
+          );
+          const turnDiff =
+            fix.headingDeg !== null && this.lastEvaluatedFix.headingDeg !== null
+              ? headingDiffDeg(fix.headingDeg, this.lastEvaluatedFix.headingDeg)
+              : 0;
+          if (movedM < 2.2 && turnDiff < 10 && fix.speedKmh < 1.2) {
+            return;
+          }
+        }
+
+        this.lastEvaluatedFix = fix;
+        this.lastEvaluatedAtMs = nowMs;
+
         const snap = this.evaluateAndRender();
         void this.tileManager.updatePosition(
           fix.lat,
@@ -278,10 +317,32 @@ class CyclingComputerApp {
           this.settings.mapHeadingUp ? 'Zemljevid: smer vožnje' : 'Zemljevid: sever zgoraj'
         );
       },
+      onMapZoomChange: (zoom) => {
+        this.settings.mapZoom = Number(zoom.toFixed(2));
+        saveSettings(this.settings);
+      },
+      onProfileZoomStep: (dir) => {
+        const idx = PROFILE_RANGE_ORDER.indexOf(this.settings.profileRange);
+        // 'in' -> manjši razpon (povečava detajla), 'out' -> večji razpon (širši pregled)
+        const nextIdx =
+          dir === 'in'
+            ? Math.max(0, idx - 1)
+            : Math.min(PROFILE_RANGE_ORDER.length - 1, idx + 1);
+        if (nextIdx !== idx) {
+          this.setProfileRange(PROFILE_RANGE_ORDER[nextIdx]);
+        }
+      },
+      onProfileCycle: () => {
+        const idx = PROFILE_RANGE_ORDER.indexOf(this.settings.profileRange);
+        const next = PROFILE_RANGE_ORDER[(idx + 1) % PROFILE_RANGE_ORDER.length];
+        this.setProfileRange(next);
+      },
     });
 
     this.hud.setFallbackCenter(this.lastKnownPos);
     this.hud.setMapLayout(this.settings.mapLayout);
+    this.hud.setMapZoom(this.settings.mapZoom);
+    this.hud.setProfileRangeLabel(this.settings.profileRange);
     this.hud.setMapOptions(
       this.settings.mapHeadingUp,
       this.settings.mapTilesEnabled,
@@ -319,6 +380,20 @@ class CyclingComputerApp {
       );
     });
 
+    this.evaluateAndRender();
+  }
+
+  private setProfileRange(range: ProfileRangeMode): void {
+    this.settings.profileRange = range;
+    saveSettings(this.settings);
+    this.hud.setProfileRangeLabel(range);
+    const label =
+      range === 'summit'
+        ? 'Cel klanec'
+        : range >= 1000
+          ? `${formatSlNumber(range / 1000, 1)} km`
+          : `${range} m`;
+    this.hud.showToast(`Profil: ${label}`);
     this.evaluateAndRender();
   }
 
@@ -384,7 +459,7 @@ class CyclingComputerApp {
 
     this.downloadProgress = {
       phase: 'roads',
-      message: `Pripravljam prenos ${this.downloadRadiusKm} km (vse ceste + gozdne poti + AWS višine)…`,
+      message: `Pripravljam prenos ${this.downloadRadiusKm} km (vse ceste + gozdne poti + Mapterhorn LiDAR)…`,
       percent: 4,
     };
     this.renderDrawer();
@@ -473,7 +548,8 @@ class CyclingComputerApp {
         snap = evaluateGpxPosition(
           this.gpxRoute,
           matched.distMeters,
-          this.lastGpsFix.speedKmh
+          this.lastGpsFix.speedKmh,
+          this.settings.profileRange
         );
         snap.lateralDistMeters = matched.lateralDistMeters;
         snap.offRoute = matched.lateralDistMeters > 90;
@@ -484,6 +560,7 @@ class CyclingComputerApp {
           headingDeg: this.lastGpsFix.headingDeg,
           speedKmh: this.lastGpsFix.speedKmh,
           preferredEdgeId: this.lastMatchedEdgeId,
+          profileRange: this.settings.profileRange,
           summitLockRef: this.summitLockRef,
         });
         if (snap?.matchedEdgeId) {
@@ -492,7 +569,7 @@ class CyclingComputerApp {
       }
     } else if (this.mode === 'gpx' && this.gpxRoute) {
       // Dokler GPS še išče signal, prikaži pregled začetka načrtovane / GPX poti na zemljevidu.
-      snap = evaluateGpxPosition(this.gpxRoute, 0, 0);
+      snap = evaluateGpxPosition(this.gpxRoute, 0, 0, this.settings.profileRange);
     }
 
     this.hud.update(snap, this.hr.getState(), {
@@ -1040,7 +1117,7 @@ class CyclingComputerApp {
           </button>
         </div>
         <div class="status-note">
-          Med vožnjo v ozadju sproti prenaša 5×5 km ploščice z <strong>VSEMI cestami, makadami in gozdnimi potmi</strong> ter AWS Terrarium višinami (~14 m) vsaj <strong>10–12 km pred tabo</strong> (tudi na 100+ km turah).
+          Med vožnjo v ozadju sproti prenaša 5×5 km ploščice z <strong>VSEMI cestami, makadami, gozdnimi in pešpotmi</strong> ter <strong>Mapterhorn LiDAR/TINITALY višinami (~3,5 m, goli teren)</strong> vsaj <strong>10–12 km pred tabo</strong>.
         </div>
       </div>
 
@@ -1099,7 +1176,7 @@ class CyclingComputerApp {
         <div class="panel-section-title">Shranjeno v telefonu (IndexedDB)</div>
         <div class="list-item">
           <div class="list-item-info">
-            <div class="list-item-title tabular">${s.roadTileCount} cestnih ploščic · ${s.terrainTileCount} višinskih (z13)</div>
+            <div class="list-item-title tabular">${s.roadTileCount} cestnih ploščic · ${s.terrainTileCount} višinskih (z14 LiDAR)</div>
             <div class="list-item-sub tabular">Približno ${formatSlNumber(s.approxMb, 1)} MB offline ${
               s.loadingTileKey ? '· prenašam v ozadju…' : ''
             }</div>
@@ -1248,7 +1325,7 @@ class CyclingComputerApp {
             ${this.wakeLock.isActive() ? '☀ Zaslon ostane buden' : 'Aktiviraj Wake Lock'}
           </button>
         </div>
-        <div class="status-note">Vrhomer v2.1 · AWS Terrarium DEM (~14 m) · 5×5 km ploščice (vključno s pešpotmi) · brez surove GPS višine.</div>
+        <div class="status-note">Vrhomer v2.2 · Mapterhorn ARSO LiDAR / TINITALY (~3,5 m) · 75 m glajenje · varčevanje z baterijo.</div>
       </div>
     `;
 

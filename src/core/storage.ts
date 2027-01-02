@@ -1,7 +1,7 @@
 import type { RoadTileData } from '../types';
 
 const DB_NAME = 'vrhomer-offline-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3; // v3: počisti stare AWS DSM ploščice ob prehodu na Mapterhorn ARSO LiDAR DMR!
 const ROAD_TILES_STORE = 'road_tiles';
 const TERRAIN_TILES_STORE = 'terrain_tiles';
 
@@ -22,13 +22,19 @@ function openDb(): Promise<IDBDatabase> {
       reject(req.error ?? new Error('IndexedDB ni na voljo.'));
     };
     req.onsuccess = () => resolve(req.result);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (ev) => {
       const db = req.result;
+      const oldVersion = ev.oldVersion;
       if (!db.objectStoreNames.contains(ROAD_TILES_STORE)) {
         db.createObjectStore(ROAD_TILES_STORE, { keyPath: 'key' });
+      } else if (oldVersion < 3) {
+        // Ob prehodu na Mapterhorn LiDAR DMR počisti stare AWS DSM ploščice, da telefon takoj dobi čiste višine.
+        req.transaction?.objectStore(ROAD_TILES_STORE).clear();
       }
       if (!db.objectStoreNames.contains(TERRAIN_TILES_STORE)) {
         db.createObjectStore(TERRAIN_TILES_STORE, { keyPath: 'key' });
+      } else if (oldVersion < 3) {
+        req.transaction?.objectStore(TERRAIN_TILES_STORE).clear();
       }
     };
   });

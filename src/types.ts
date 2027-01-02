@@ -3,6 +3,7 @@ export type ActivePanel = 'ride' | 'route' | 'gpx' | 'download' | 'settings';
 export type MapLayout = 'off' | 'top' | 'split' | 'full';
 export type MapBaseStyle = 'cyclosm' | 'opentopo' | 'osm-dark';
 export type RouteProfile = 'fastbike' | 'trekking' | 'mtb';
+export type ProfileRangeMode = 500 | 1000 | 1500 | 3000 | 'summit';
 
 export type NavTurnType =
   | 'straight'
@@ -200,6 +201,7 @@ export interface ClimbSnapshot {
   remainingDistMeters: number;
   remainingGainMeters: number;
   profile: ProfileSample[];
+  profileRangeMeters: number;
   junctionMarkers: JunctionMarker[];
   upcomingJunction: UpcomingJunction | null;
   nextTurn: NavInstruction | null;
@@ -249,6 +251,8 @@ export interface AppSettings {
   autoWakeLock: boolean;
   mapLayout: MapLayout;
   mapBaseStyle: MapBaseStyle;
+  mapZoom: number;
+  profileRange: ProfileRangeMode;
   navEnabled: boolean;
   mapHeadingUp: boolean;
   mapTilesEnabled: boolean;

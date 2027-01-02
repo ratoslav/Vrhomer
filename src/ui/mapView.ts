@@ -89,13 +89,12 @@ export class MapView {
   private resizeObserver: ResizeObserver;
 
   private zoom = 15.0;
-  private defaultZoom = 15.0;
   private headingUp = true;
   private tilesEnabled = true;
   private baseStyle: MapBaseStyle = 'cyclosm';
   private anchorYRatio = 0.66;
 
-  // Stanje prostega premikanja (pan/pinch) in samodejnega vračanja
+  // Stanje prostega premikanja (pan/pinch) in samodejnega vračanja (ZOOM OSTANE TAK, KOT GA NASTAVIŠ!)
   private freePan = false;
   private panCenter: GeoPoint | null = null;
   private lockedRotRad = 0;
@@ -105,13 +104,14 @@ export class MapView {
     durationMs: number;
     fromLat: number;
     fromLon: number;
-    fromZoom: number;
   } | null = null;
 
   private activePointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist = 0;
 
-  private tileCache = new Map<string, HTMLImageElement>();
+  // Predfiltrirane ploščice (filter se izvede SAMO ENKRAT ob prenosu -> ogromen prihranek GPU baterije!)
+  private tileCache = new Map<string, HTMLCanvasElement | null>();
+  private tileLoading = new Set<string>();
   private tileFailed = new Set<string>();
 
   private lastSnapshot: ClimbSnapshot | null = null;
@@ -121,13 +121,18 @@ export class MapView {
   private smoothHeadingRad: number | null = null;
 
   private onFreePanChange?: (isFreePan: boolean) => void;
+  private onZoomChange?: (zoom: number) => void;
 
   constructor(
     canvas: HTMLCanvasElement,
-    onFreePanChange?: (isFreePan: boolean) => void
+    callbacks?: {
+      onFreePanChange?: (isFreePan: boolean) => void;
+      onZoomChange?: (zoom: number) => void;
+    }
   ) {
     this.canvas = canvas;
-    this.onFreePanChange = onFreePanChange;
+    this.onFreePanChange = callbacks?.onFreePanChange;
+    this.onZoomChange = callbacks?.onZoomChange;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Map Canvas 2D context ni na voljo.');
     this.ctx = ctx;
@@ -153,11 +158,11 @@ export class MapView {
   }
 
   setZoom(zoom: number, fromUser = false): void {
-    this.zoom = Math.max(11.5, Math.min(18.0, zoom));
+    const next = Math.max(11.5, Math.min(18.0, zoom));
+    this.zoom = next;
     if (fromUser) {
-      this.scheduleAutoRecenter();
-    } else {
-      this.defaultZoom = this.zoom;
+      this.onZoomChange?.(next);
+      if (this.freePan) this.scheduleAutoRecenter();
     }
     this.redraw();
   }
@@ -184,6 +189,7 @@ export class MapView {
     if (this.baseStyle !== style) {
       this.baseStyle = style;
       this.tileCache.clear();
+      this.tileLoading.clear();
       this.tileFailed.clear();
       this.redraw();
     }
@@ -198,33 +204,30 @@ export class MapView {
     return this.freePan;
   }
 
-  /** Takojšnja gladka vrnitev na uporabnikovo GPS lokacijo. */
+  /** Takojšnja gladka vrnitev na uporabnikovo GPS lokacijo (brez spreminjanja nastavljenega zooma!). */
   recenterNow(): void {
     if (this.recenterTimer !== null) {
       window.clearTimeout(this.recenterTimer);
       this.recenterTimer = null;
     }
-    const target = this.getLiveCenter();
     if (this.panCenter) {
       this.recenterAnim = {
         startMs: performance.now(),
         durationMs: 420,
         fromLat: this.panCenter.lat,
         fromLon: this.panCenter.lon,
-        fromZoom: this.zoom,
       };
       this.freePan = false;
       this.onFreePanChange?.(false);
-      this.stepRecenterAnim(target);
+      this.stepRecenterAnim();
     } else {
       this.freePan = false;
-      this.zoom = this.defaultZoom;
       this.onFreePanChange?.(false);
       this.redraw();
     }
   }
 
-  private stepRecenterAnim(_target: GeoPoint): void {
+  private stepRecenterAnim(): void {
     const tick = () => {
       if (!this.recenterAnim) return;
       const now = performance.now();
@@ -235,8 +238,6 @@ export class MapView {
         lat: this.recenterAnim.fromLat + (live.lat - this.recenterAnim.fromLat) * ease,
         lon: this.recenterAnim.fromLon + (live.lon - this.recenterAnim.fromLon) * ease,
       };
-      this.zoom =
-        this.recenterAnim.fromZoom + (this.defaultZoom - this.recenterAnim.fromZoom) * ease;
       this.redraw();
       if (t < 1) {
         requestAnimationFrame(tick);
@@ -313,8 +314,9 @@ export class MapView {
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         if (this.lastPinchDist > 10 && dist > 10) {
           const ratio = dist / this.lastPinchDist;
-          this.enterFreePan();
           this.zoom = Math.max(11.5, Math.min(18.0, this.zoom + Math.log2(ratio)));
+          this.onZoomChange?.(this.zoom);
+          if (this.freePan) this.scheduleAutoRecenter();
           this.redraw();
         }
         this.lastPinchDist = dist;
@@ -341,10 +343,8 @@ export class MapView {
       'wheel',
       (e) => {
         e.preventDefault();
-        this.enterFreePan();
         const delta = e.deltaY < 0 ? 0.45 : -0.45;
-        this.zoom = Math.max(11.5, Math.min(18.0, this.zoom + delta));
-        this.redraw();
+        this.setZoom(this.zoom + delta, true);
       },
       { passive: false }
     );
@@ -375,31 +375,45 @@ export class MapView {
     this.redraw();
   }
 
-  private getTile(z: number, x: number, y: number): HTMLImageElement | null {
+  private getTile(z: number, x: number, y: number): HTMLCanvasElement | null {
     const maxTile = 1 << z;
     if (y < 0 || y >= maxTile) return null;
     const wrappedX = ((x % maxTile) + maxTile) % maxTile;
-    const key = `${this.baseStyle}/${z}/${wrappedX}/${y}`;
+    const style = this.baseStyle;
+    const key = `${style}/${z}/${wrappedX}/${y}`;
     if (this.tileFailed.has(key)) return null;
 
     const cached = this.tileCache.get(key);
-    if (cached) {
-      return cached.complete && cached.naturalWidth > 0 ? cached : null;
-    }
+    if (cached) return cached;
+    if (this.tileLoading.has(key)) return null;
 
+    this.tileLoading.add(key);
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.src = buildTileUrl(this.baseStyle, z, wrappedX, y);
-    img.onload = () => this.redraw();
+    img.src = buildTileUrl(style, z, wrappedX, y);
+    img.onload = () => {
+      this.tileLoading.delete(key);
+      // Uporabi temni OLED filter SAMO ENKRAT in shrani predfiltrirano ploščico -> ogromen prihranek GPU!
+      const off = document.createElement('canvas');
+      off.width = TILE_SIZE;
+      off.height = TILE_SIZE;
+      const octx = off.getContext('2d');
+      if (octx) {
+        octx.filter = tileFilterForStyle(style);
+        octx.drawImage(img, 0, 0, TILE_SIZE, TILE_SIZE);
+        octx.filter = 'none';
+      }
+      this.tileCache.set(key, off);
+      if (this.tileCache.size > 72) {
+        const oldest = this.tileCache.keys().next().value;
+        if (oldest) this.tileCache.delete(oldest);
+      }
+      this.redraw();
+    };
     img.onerror = () => {
+      this.tileLoading.delete(key);
       this.tileFailed.add(key);
     };
-    this.tileCache.set(key, img);
-
-    if (this.tileCache.size > 80) {
-      const oldest = this.tileCache.keys().next().value;
-      if (oldest) this.tileCache.delete(oldest);
-    }
     return null;
   }
 
@@ -409,7 +423,8 @@ export class MapView {
 
     const width = Math.max(120, Math.floor(parent.clientWidth));
     const height = Math.max(80, Math.floor(parent.clientHeight));
-    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    // Omeji DPR na 2 za občutno nižjo porabo GPU/baterije na telefonu.
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
 
     if (this.canvas.width !== width * dpr || this.canvas.height !== height * dpr) {
       this.canvas.width = width * dpr;
@@ -472,13 +487,12 @@ export class MapView {
 
       ctx.save();
       ctx.globalAlpha = 0.78;
-      ctx.filter = tileFilterForStyle(this.baseStyle);
       for (let tx = tx0; tx <= tx1; tx++) {
         for (let ty = ty0; ty <= ty1; ty++) {
-          const img = this.getTile(tileZ, tx, ty);
-          if (img) {
+          const tileCanvas = this.getTile(tileZ, tx, ty);
+          if (tileCanvas) {
             ctx.drawImage(
-              img,
+              tileCanvas,
               tx * drawSize,
               ty * drawSize,
               drawSize + 0.5,
@@ -487,7 +501,6 @@ export class MapView {
           }
         }
       }
-      ctx.filter = 'none';
       ctx.restore();
     } else {
       // Subtilna offline mreža

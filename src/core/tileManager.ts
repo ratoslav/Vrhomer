@@ -192,7 +192,8 @@ export class RoadTileManager {
     // Prioriteta 0: trenutna ploščica (takoj!)
     consider(cx, cy, 0);
 
-    // Prioriteta 1–2: 2 polni ploščici naprej v smeri vožnje (7,5–12,5 km pred kolesarjem!)
+    // Če se premikamo (poznamo smer vožnje), varčno prednalagaj samo 2 ploščici naprej (10–12 km)
+    // in ne vseh 9 ploščic naokoli ob mirovanju — ogromen prihranek 5G baterije!
     if (headingDeg !== null) {
       const f1x = cx + Math.round(vx);
       const f1y = cy + Math.round(vy);
@@ -202,25 +203,11 @@ export class RoadTileManager {
       const f2y = cy + Math.round(vy * 2);
       consider(f2x, f2y, 2);
 
-      // Levo/desno ob 1. in 2. ploščici naprej (da ovinki in stranske ceste ne uidejo)
-      const px = -vy;
-      const py = vx;
-      consider(cx + Math.round(vx + px * 0.7), cy + Math.round(vy + py * 0.7), 3);
-      consider(cx + Math.round(vx - px * 0.7), cy + Math.round(vy - py * 0.7), 3);
-
       // Če motor zazna mega-klanec, ki se še vzpenja na robu 2. ploščice, dodaj še 3. ploščico (~17 km)!
       if (needsExtraAhead) {
         const f3x = cx + Math.round(vx * 3);
         const f3y = cy + Math.round(vy * 3);
         consider(f3x, f3y, 2.5);
-      }
-    }
-
-    // Prioriteta 4: sosednje 3x3 ploščice okoli kolesarja (~5–7,5 km v vse smeri)
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        if (dx === 0 && dy === 0) continue;
-        consider(cx + dx, cy + dy, 4 + Math.hypot(dx, dy));
       }
     }
 

@@ -1,24 +1,34 @@
 import type { GraphNode } from '../types';
 import { loadTerrainTileBlob, saveTerrainTileBlob } from './storage';
 
-const TERRARIUM_ZOOM = 13; // ~14 m / piksel v Sloveniji!
-const TILE_SIZE = 256;
-const TERRARIUM_ENDPOINTS = [
-  'https://s3.amazonaws.com/elevation-tiles-prod/terrarium',
-  'https://elevation-tiles-prod-eu.s3.eu-central-1.amazonaws.com/terrarium',
-];
+/**
+ * Mapterhorn Terrarium WebP (512x512, z14 -> ~3,5 m / piksel!):
+ * - Slovenija: uradni ARSO 1 m LiDAR DMR (goli teren — brez stavb in dreves!)
+ * - Italija: uradni INGV TINITALY 10 m DTM (+ 2,5–5 m severna Italija)
+ * - Avstrija: BEV 1 m LiDAR DGM
+ * - Hrvaška: Copernicus GLO-30
+ * Rezerva: AWS Terrain Terrarium (256x256, z13) in Open-Meteo.
+ */
+const MAPTERHORN_ZOOM = 14;
+const MAPTERHORN_BASE = 'https://tiles.mapterhorn.com';
+const AWS_FALLBACK_ZOOM = 13;
+const AWS_FALLBACK_BASE = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium';
 const OPEN_METEO_URL = 'https://api.open-meteo.com/v1/elevation';
 
-// Predpomnilnik dekodiranih ploščic v RAM-u (Float32Array 256x256 = 256 KB na ploščico)
-const decodedCache = new Map<string, Float32Array>();
-const inflightTiles = new Map<string, Promise<Float32Array | null>>();
-const MAX_RAM_TILES = 48;
+interface DecodedDemTile {
+  size: number; // 512 za Mapterhorn, 256 za AWS
+  data: Float32Array;
+}
+
+const decodedCache = new Map<string, DecodedDemTile>();
+const inflightTiles = new Map<string, Promise<DecodedDemTile | null>>();
+const MAX_RAM_TILES = 36;
 
 function latLonToTileCoords(
   lat: number,
   lon: number,
   zoom: number
-): { tx: number; ty: number; px: number; py: number } {
+): { tx: number; ty: number; u: number; v: number } {
   const n = 1 << zoom;
   const latRad = (lat * Math.PI) / 180;
   const xFloat = ((lon + 180) / 360) * n;
@@ -27,20 +37,19 @@ function latLonToTileCoords(
 
   const tx = Math.floor(xFloat);
   const ty = Math.floor(yFloat);
-  const px = (xFloat - tx) * TILE_SIZE;
-  const py = (yFloat - ty) * TILE_SIZE;
-  return { tx, ty, px, py };
+  return { tx, ty, u: xFloat - tx, v: yFloat - ty };
 }
 
-async function decodeTerrariumBlob(blob: Blob): Promise<Float32Array> {
+async function decodeTerrariumBlob(blob: Blob): Promise<DecodedDemTile> {
   const bitmap = await createImageBitmap(blob);
+  const size = bitmap.width; // 512 za Mapterhorn WebP ali 256 za AWS PNG
   const canvas =
     typeof OffscreenCanvas !== 'undefined'
-      ? new OffscreenCanvas(TILE_SIZE, TILE_SIZE)
+      ? new OffscreenCanvas(size, size)
       : (() => {
           const c = document.createElement('canvas');
-          c.width = TILE_SIZE;
-          c.height = TILE_SIZE;
+          c.width = size;
+          c.height = size;
           return c;
         })();
 
@@ -50,11 +59,11 @@ async function decodeTerrariumBlob(blob: Blob): Promise<Float32Array> {
     | null;
   if (!ctx) throw new Error('Canvas 2D za branje višine ni na voljo.');
 
-  ctx.drawImage(bitmap, 0, 0, TILE_SIZE, TILE_SIZE);
+  ctx.drawImage(bitmap, 0, 0, size, size);
   bitmap.close();
 
-  const imgData = ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
-  const eles = new Float32Array(TILE_SIZE * TILE_SIZE);
+  const imgData = ctx.getImageData(0, 0, size, size).data;
+  const eles = new Float32Array(size * size);
 
   for (let i = 0, p = 0; i < eles.length; i++, p += 4) {
     const r = imgData[p];
@@ -63,42 +72,41 @@ async function decodeTerrariumBlob(blob: Blob): Promise<Float32Array> {
     eles[i] = r * 256 + g + b / 256 - 32768;
   }
 
-  return eles;
+  return { size, data: eles };
 }
 
-async function getTerrariumTile(
+async function getDemTile(
+  source: 'mh' | 'aws',
   z: number,
   tx: number,
   ty: number,
   signal?: AbortSignal
-): Promise<Float32Array | null> {
-  const key = `${z}/${tx}/${ty}`;
+): Promise<DecodedDemTile | null> {
+  const key = `${source}/${z}/${tx}/${ty}`;
   const mem = decodedCache.get(key);
   if (mem) return mem;
 
   const existing = inflightTiles.get(key);
   if (existing) return existing;
 
-  const work = (async (): Promise<Float32Array | null> => {
+  const work = (async (): Promise<DecodedDemTile | null> => {
     try {
-      // 1) Preveri IndexedDB (100 % offline!)
       let blob = await loadTerrainTileBlob(key).catch(() => null);
 
-      // 2) Če še ni v IndexedDB, prenesi iz AWS S3 Open Data (brez API ključa, brez 429)
       if (!blob) {
         if (!navigator.onLine) return null;
-        for (const base of TERRARIUM_ENDPOINTS) {
-          try {
-            const res = await fetch(`${base}/${z}/${tx}/${ty}.png`, { signal });
-            if (res.ok) {
-              blob = await res.blob();
-              // Shrani za offline uporabo v IndexedDB.
-              void saveTerrainTileBlob(key, blob).catch(() => {});
-              break;
-            }
-          } catch (err) {
-            if (signal?.aborted) throw err;
+        const url =
+          source === 'mh'
+            ? `${MAPTERHORN_BASE}/${z}/${tx}/${ty}.webp`
+            : `${AWS_FALLBACK_BASE}/${z}/${tx}/${ty}.png`;
+        try {
+          const res = await fetch(url, { signal });
+          if (res.ok) {
+            blob = await res.blob();
+            void saveTerrainTileBlob(key, blob).catch(() => {});
           }
+        } catch (err) {
+          if (signal?.aborted) throw err;
         }
       }
 
@@ -120,20 +128,22 @@ async function getTerrariumTile(
   return work;
 }
 
-function sampleBilinear(grid: Float32Array, px: number, py: number): number {
-  const x = Math.max(0, Math.min(TILE_SIZE - 1.0001, px));
-  const y = Math.max(0, Math.min(TILE_SIZE - 1.0001, py));
+function sampleBilinear(tile: DecodedDemTile, u: number, v: number): number {
+  const s = tile.size;
+  const x = Math.max(0, Math.min(s - 1.0001, u * s));
+  const y = Math.max(0, Math.min(s - 1.0001, v * s));
   const x0 = Math.floor(x);
   const y0 = Math.floor(y);
-  const x1 = Math.min(TILE_SIZE - 1, x0 + 1);
-  const y1 = Math.min(TILE_SIZE - 1, y0 + 1);
+  const x1 = Math.min(s - 1, x0 + 1);
+  const y1 = Math.min(s - 1, y0 + 1);
   const fx = x - x0;
   const fy = y - y0;
 
-  const e00 = grid[y0 * TILE_SIZE + x0];
-  const e01 = grid[y0 * TILE_SIZE + x1];
-  const e10 = grid[y1 * TILE_SIZE + x0];
-  const e11 = grid[y1 * TILE_SIZE + x1];
+  const d = tile.data;
+  const e00 = d[y0 * s + x0];
+  const e01 = d[y0 * s + x1];
+  const e10 = d[y1 * s + x0];
+  const e11 = d[y1 * s + x1];
 
   const top = e00 + (e01 - e00) * fx;
   const bot = e10 + (e11 - e10) * fx;
@@ -170,9 +180,10 @@ async function fallbackOpenMeteo(
 }
 
 /**
- * Visokoločljivo (~14 m / piksel!) pridobivanje nadmorske višine iz AWS Terrain Terrarium
- * PNG ploščic (z13) z bilineárno interpolacijo in trajnim offline predpomnilnikom v IndexedDB.
- * Brez API ključa in brez omejitve zahtevkov (429).
+ * Visokoločljivo pridobivanje nadmorskih višin golega terena (brez stavb in dreves!):
+ * 1) Primarno: Mapterhorn z14 (512x512 WebP, ~3,5 m/px; ARSO 1 m LiDAR v SLO, TINITALY 10 m v IT).
+ * 2) Rezerva: AWS Terrain Terrarium z13 (256x256 PNG).
+ * 3) Rezerva: Open-Meteo Elevation API.
  */
 export async function enrichNodesWithElevation(
   nodes: GraphNode[],
@@ -181,30 +192,28 @@ export async function enrichNodesWithElevation(
 ): Promise<void> {
   if (nodes.length === 0) return;
 
-  // Združi vozlišča po z13 Terrarium ploščicah (~3,5 x 3,5 km na ploščico).
   const byTile = new Map<
     string,
-    { tx: number; ty: number; entries: Array<{ idx: number; px: number; py: number }> }
+    { tx: number; ty: number; entries: Array<{ idx: number; u: number; v: number }> }
   >();
 
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    const tc = latLonToTileCoords(n.lat, n.lon, TERRARIUM_ZOOM);
-    const key = `${TERRARIUM_ZOOM}/${tc.tx}/${tc.ty}`;
+    const tc = latLonToTileCoords(n.lat, n.lon, MAPTERHORN_ZOOM);
+    const key = `${tc.tx}/${tc.ty}`;
     let group = byTile.get(key);
     if (!group) {
       group = { tx: tc.tx, ty: tc.ty, entries: [] };
       byTile.set(key, group);
     }
-    group.entries.push({ idx: i, px: tc.px, py: tc.py });
+    group.entries.push({ idx: i, u: tc.u, v: tc.v });
   }
 
   const groups = Array.from(byTile.values());
   const totalTiles = groups.length;
   let loadedTiles = 0;
-  let missingIndices: number[] = [];
+  const missingIndices: number[] = [];
 
-  // Prenesi / preberi ploščice v majhnih vzporednih skupinah (po 4 naenkrat).
   const concurrency = 4;
   for (let i = 0; i < totalTiles; i += concurrency) {
     if (signal?.aborted) throw new Error('Prenos je bil preklican.');
@@ -212,10 +221,10 @@ export async function enrichNodesWithElevation(
 
     await Promise.all(
       chunk.map(async (g) => {
-        const grid = await getTerrariumTile(TERRARIUM_ZOOM, g.tx, g.ty, signal);
-        if (grid) {
+        const tile = await getDemTile('mh', MAPTERHORN_ZOOM, g.tx, g.ty, signal);
+        if (tile) {
           for (const entry of g.entries) {
-            nodes[entry.idx].ele = sampleBilinear(grid, entry.px, entry.py);
+            nodes[entry.idx].ele = sampleBilinear(tile, entry.u, entry.v);
           }
         } else {
           for (const entry of g.entries) {
@@ -232,13 +241,44 @@ export async function enrichNodesWithElevation(
     );
   }
 
-  // Če je AWS S3 popolnoma nedosegljiv za katero ploščico, poskusi Open-Meteo rezervo.
-  if (missingIndices.length > 0 && missingIndices.length <= 400 && navigator.onLine) {
-    try {
-      const missingNodes = missingIndices.map((idx) => nodes[idx]);
-      await fallbackOpenMeteo(missingNodes, () => {}, signal);
-    } catch {
-      // Če ne uspe niti rezerva, obdrži 0 ali obstoječo vrednost brez rušenja.
+  // Rezerva 1: AWS Terrarium z13 za morebitne manjkajoče ploščice
+  if (missingIndices.length > 0 && navigator.onLine) {
+    const stillMissing: number[] = [];
+    const awsGroups = new Map<
+      string,
+      { tx: number; ty: number; entries: Array<{ idx: number; u: number; v: number }> }
+    >();
+    for (const idx of missingIndices) {
+      const n = nodes[idx];
+      const tc = latLonToTileCoords(n.lat, n.lon, AWS_FALLBACK_ZOOM);
+      const key = `${tc.tx}/${tc.ty}`;
+      let g = awsGroups.get(key);
+      if (!g) {
+        g = { tx: tc.tx, ty: tc.ty, entries: [] };
+        awsGroups.set(key, g);
+      }
+      g.entries.push({ idx, u: tc.u, v: tc.v });
+    }
+    for (const g of awsGroups.values()) {
+      const tile = await getDemTile('aws', AWS_FALLBACK_ZOOM, g.tx, g.ty, signal);
+      if (tile) {
+        for (const e of g.entries) nodes[e.idx].ele = sampleBilinear(tile, e.u, e.v);
+      } else {
+        for (const e of g.entries) stillMissing.push(e.idx);
+      }
+    }
+
+    // Rezerva 2: Open-Meteo
+    if (stillMissing.length > 0 && stillMissing.length <= 400) {
+      try {
+        await fallbackOpenMeteo(
+          stillMissing.map((idx) => nodes[idx]),
+          () => {},
+          signal
+        );
+      } catch {
+        // tiho prezri
+      }
     }
   }
 }
