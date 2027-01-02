@@ -450,6 +450,7 @@ export class HudView {
       activeGraph: RoadGraph | null;
       activeGpx: GpxRoute | null;
       tileStats: TileCacheStats;
+      barometerActive?: boolean;
     }
   ): void {
     // GPS status oznaka
@@ -499,12 +500,13 @@ export class HudView {
     const glowColor = grade >= 0 ? gradeGlow(grade) : 'rgba(56, 189, 248, 0.22)';
     this.els.heroGlow.style.background = `radial-gradient(ellipse at 35% 50%, ${glowColor} 0%, rgba(0,0,0,0) 72%)`;
 
+    const sensorTag = opts.barometerActive ? 'BARO + LiDAR' : 'NAKLON';
     const statusLabel =
       snap?.status === 'climb'
-        ? 'VZPON · NAKLON'
+        ? `VZPON · ${sensorTag}`
         : snap?.status === 'descent'
-          ? 'SPUST · NAKLON'
-          : 'RAVNINA · NAKLON';
+          ? `SPUST · ${sensorTag}`
+          : `RAVNINA · ${sensorTag}`;
     this.els.heroStatus.textContent = statusLabel;
 
     this.els.remDistVal.textContent = formatDistanceKm(snap?.remainingDistMeters ?? 0);

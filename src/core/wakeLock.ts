@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { setNativeKeepScreenOn } from './barometer';
+
 interface WakeLockSentinelLike {
   released: boolean;
   release(): Promise<void>;
@@ -9,6 +12,7 @@ interface WakeLockSentinelLike {
  */
 export class WakeLockManager {
   private sentinel: WakeLockSentinelLike | null = null;
+  private nativeActive = false;
   private enabled = false;
   private onStatus: (active: boolean, supported: boolean) => void;
 
@@ -23,10 +27,12 @@ export class WakeLockManager {
   }
 
   isSupported(): boolean {
+    if (Capacitor.isNativePlatform()) return true;
     return typeof navigator !== 'undefined' && 'wakeLock' in navigator;
   }
 
   isActive(): boolean {
+    if (Capacitor.isNativePlatform()) return this.nativeActive;
     return Boolean(this.sentinel && !this.sentinel.released);
   }
 
@@ -37,6 +43,12 @@ export class WakeLockManager {
 
   async disable(): Promise<void> {
     this.enabled = false;
+    if (Capacitor.isNativePlatform()) {
+      await setNativeKeepScreenOn(false);
+      this.nativeActive = false;
+      this.onStatus(false, true);
+      return;
+    }
     if (this.sentinel) {
       try {
         await this.sentinel.release();
@@ -49,6 +61,12 @@ export class WakeLockManager {
   }
 
   private async acquire(): Promise<void> {
+    if (Capacitor.isNativePlatform()) {
+      const ok = await setNativeKeepScreenOn(true);
+      this.nativeActive = ok;
+      this.onStatus(ok, true);
+      return;
+    }
     if (!('wakeLock' in navigator) || !navigator.wakeLock) {
       this.onStatus(false, false);
       return;

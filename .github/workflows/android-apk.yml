@@ -1,0 +1,74 @@
+name: Zgradi Android APK
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "android-apk"
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prenesi kodo
+        uses: actions/checkout@v4
+
+      - name: Nastavi Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Nastavi Java 21 (za Capacitor 7 / Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Namesti npm odvisnosti
+        run: npm ci
+
+      - name: Zgradi spletno aplikacijo (dist)
+        run: npm run build
+
+      - name: Sinhroniziraj Capacitor Android
+        run: npx cap sync android
+
+      - name: Zgradi Android APK (debug-signed za takojšnjo namestitev)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Pripravi Vrhomer-android.apk
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Vrhomer-android.apk
+          ls -lh Vrhomer-android.apk
+
+      - name: Naloži APK kot GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vrhomer-android-apk
+          path: Vrhomer-android.apk
+          retention-days: 30
+
+      - name: Objavi / posodobi GitHub Release (latest-apk)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release upload latest-apk Vrhomer-android.apk --clobber
+            gh release edit latest-apk \
+              --title "Vrhomer Android APK (Pixel 8 · Barometer + BLE HR)" \
+              --notes "Samodejno zgrajen Android .apk iz zadnje verzije (commit ${GITHUB_SHA::7}). Prenesi **Vrhomer-android.apk** neposredno na telefon in namesti."
+          else
+            gh release create latest-apk Vrhomer-android.apk \
+              --title "Vrhomer Android APK (Pixel 8 · Barometer + BLE HR)" \
+              --notes "Samodejno zgrajen Android .apk (commit ${GITHUB_SHA::7}). Vključuje strojni barometer (TYPE_PRESSURE) + nativni BLE HR (0x180D) + Mapterhorn LiDAR višine."
+          fi

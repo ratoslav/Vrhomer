@@ -280,4 +280,5 @@ export interface AppSettings {
   routeProfile: RouteProfile;
   autoReroute: boolean;
   learnFavoriteRoutes: boolean;
+  useBarometer: boolean;
 }

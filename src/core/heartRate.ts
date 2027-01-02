@@ -1,8 +1,24 @@
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import type { HeartRateState } from '../types';
 import { hrZoneInfo } from './geo';
 
 const HR_SERVICE_UUID = 0x180d;
 const HR_MEASUREMENT_UUID = 0x2a37;
+
+interface BleHrPluginInterface {
+  connect(): Promise<{ connected: boolean; deviceName?: string }>;
+  disconnect(): Promise<{ disconnected: boolean }>;
+  addListener(
+    eventName: 'hrData',
+    listenerFunc: (data: { bpm: number; deviceName?: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'hrDisconnected',
+    listenerFunc: () => void
+  ): Promise<PluginListenerHandle>;
+}
+
+const NativeBleHr = registerPlugin<BleHrPluginInterface>('BleHr');
 
 interface BluetoothDeviceLike {
   name?: string;
@@ -39,6 +55,8 @@ interface NavigatorWithBluetooth extends Navigator {
  */
 export class HeartRateManager {
   private device: BluetoothDeviceLike | null = null;
+  private nativeDataSub: PluginListenerHandle | null = null;
+  private nativeDiscSub: PluginListenerHandle | null = null;
   private bpm = 0;
   private connected = false;
   private deviceName: string | null = null;
@@ -51,6 +69,7 @@ export class HeartRateManager {
   }
 
   isSupported(): boolean {
+    if (Capacitor.isNativePlatform()) return true;
     return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
   }
 
@@ -79,6 +98,40 @@ export class HeartRateManager {
 
   async connect(): Promise<void> {
     this.error = null;
+
+    // 1) Nativna Android APK aplikacija (Capacitor BleHr plugin — Android WebView nima navigator.bluetooth)
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await this.cleanupNativeSubs();
+        this.nativeDataSub = await NativeBleHr.addListener('hrData', (data) => {
+          if (data.bpm > 0 && data.bpm < 250) {
+            this.bpm = data.bpm;
+            if (data.deviceName) this.deviceName = data.deviceName;
+            this.connected = true;
+            this.emit();
+          }
+        });
+        this.nativeDiscSub = await NativeBleHr.addListener('hrDisconnected', () => {
+          this.connected = false;
+          this.bpm = 0;
+          this.deviceName = null;
+          this.emit();
+        });
+        const res = await NativeBleHr.connect();
+        this.connected = Boolean(res.connected);
+        this.deviceName = res.deviceName ?? 'BLE HR pas';
+        this.emit();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Povezava z BLE pasom ni uspela.';
+        this.error = msg;
+        this.connected = false;
+        await this.cleanupNativeSubs();
+        this.emit();
+      }
+      return;
+    }
+
+    // 2) Spletni brskalnik (Web Bluetooth API)
     const nav = navigator as NavigatorWithBluetooth;
     if (!nav.bluetooth) {
       this.error = 'Web Bluetooth ni podprt v tem brskalniku (uporabite Chrome na Androidu ali Bluefy na iOS).';
@@ -131,6 +184,10 @@ export class HeartRateManager {
   }
 
   disconnect(): void {
+    if (Capacitor.isNativePlatform()) {
+      void this.cleanupNativeSubs();
+      void NativeBleHr.disconnect().catch(() => {});
+    }
     if (this.device?.gatt?.connected) {
       this.device.gatt.disconnect();
     }
@@ -138,6 +195,25 @@ export class HeartRateManager {
     this.bpm = 0;
     this.deviceName = null;
     this.emit();
+  }
+
+  private async cleanupNativeSubs(): Promise<void> {
+    if (this.nativeDataSub) {
+      try {
+        await this.nativeDataSub.remove();
+      } catch {
+        // tiho
+      }
+      this.nativeDataSub = null;
+    }
+    if (this.nativeDiscSub) {
+      try {
+        await this.nativeDiscSub.remove();
+      } catch {
+        // tiho
+      }
+      this.nativeDiscSub = null;
+    }
   }
 
   private parseMeasurement(value: DataView): number {

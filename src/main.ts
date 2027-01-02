@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import './styles.css';
 import type {
   ActivePanel,
@@ -32,6 +33,7 @@ import { RideHistoryManager } from './core/rideHistory';
 import { RoadTileManager } from './core/tileManager';
 import { GpsTracker, type GpsFix } from './core/gpsTracker';
 import { HeartRateManager } from './core/heartRate';
+import { BarometerManager } from './core/barometer';
 import { WakeLockManager } from './core/wakeLock';
 import {
   formatDistanceShort,
@@ -106,6 +108,8 @@ function loadSettings(): AppSettings {
           typeof parsed.learnFavoriteRoutes === 'boolean'
             ? parsed.learnFavoriteRoutes
             : true,
+        useBarometer:
+          typeof parsed.useBarometer === 'boolean' ? parsed.useBarometer : true,
       };
     }
   } catch {
@@ -126,6 +130,7 @@ function loadSettings(): AppSettings {
     routeProfile: 'trekking',
     autoReroute: true,
     learnFavoriteRoutes: true,
+    useBarometer: true,
   };
 }
 
@@ -189,6 +194,7 @@ class CyclingComputerApp {
 
   private tileManager: RoadTileManager;
   private rideHistory: RideHistoryManager;
+  private barometer: BarometerManager;
   private gps: GpsTracker;
   private hr: HeartRateManager;
   private wakeLock: WakeLockManager;
@@ -263,6 +269,11 @@ class CyclingComputerApp {
     this.rideHistory.setEnabled(this.settings.learnFavoriteRoutes);
     void this.rideHistory.init();
 
+    this.barometer = new BarometerManager(() => {
+      if (this.activePanel === 'settings') this.renderDrawer();
+    });
+    void this.barometer.init(this.settings.useBarometer);
+
     this.hr = new HeartRateManager(() => {
       if (this.hud) this.evaluateAndRender();
     });
@@ -307,7 +318,13 @@ class CyclingComputerApp {
         this.lastEvaluatedFix = fix;
         this.lastEvaluatedAtMs = nowMs;
 
-        // Pasivno učenje dejansko prevoženih poti (lokalno v IndexedDB)
+        // Zabeleži GPS korak za fuzijo z barometrom (Pixel 8) + pasivno učenje prevoženih poti
+        this.barometer.recordGpsStep(
+          fix.lat,
+          fix.lon,
+          fix.speedKmh,
+          fix.accuracyMeters
+        );
         this.rideHistory.recordLivePoint(fix.lat, fix.lon, fix.speedKmh);
 
         const snap = this.evaluateAndRender();
@@ -443,6 +460,8 @@ class CyclingComputerApp {
   }
 
   private registerServiceWorker(): void {
+    // V nativnem Android APK-ju sredstva streže Capacitor lokalno (brez SW predpomnilnika!)
+    if (Capacitor.isNativePlatform()) return;
     if ('serviceWorker' in navigator && import.meta.env.PROD) {
       window.addEventListener('load', () => {
         void navigator.serviceWorker.register('./sw.js').catch(() => {
@@ -612,6 +631,21 @@ class CyclingComputerApp {
       snap = evaluateGpxPosition(this.gpxRoute, 0, 0, this.settings.profileRange);
     }
 
+    let usedBarometer = false;
+    if (snap && this.lastGpsFix) {
+      const fused = this.barometer.fuseGrade(
+        snap.currentGradePct,
+        this.lastGpsFix.speedKmh,
+        true
+      );
+      snap.currentGradePct = fused.gradePct;
+      usedBarometer = fused.usedBarometer;
+      if (usedBarometer) {
+        if (snap.currentGradePct >= 3.0) snap.status = 'climb';
+        else if (snap.currentGradePct <= -2.2) snap.status = 'descent';
+      }
+    }
+
     this.hud.update(snap, this.hr.getState(), {
       hasGpsFix: Boolean(this.lastGpsFix),
       gpsAccuracyMeters: this.lastGpsFix?.accuracyMeters ?? 0,
@@ -622,6 +656,7 @@ class CyclingComputerApp {
       activeGraph: this.localGraph,
       activeGpx: this.mode === 'gpx' ? this.gpxRoute : null,
       tileStats: this.tileStats,
+      barometerActive: usedBarometer,
     });
 
     return snap;
@@ -1424,6 +1459,11 @@ class CyclingComputerApp {
     this.rideHistory = new RideHistoryManager();
     this.rideHistory.setEnabled(this.settings.learnFavoriteRoutes);
     void this.rideHistory.init();
+
+    this.barometer = new BarometerManager(() => {
+      if (this.activePanel === 'settings') this.renderDrawer();
+    });
+    void this.barometer.init(this.settings.useBarometer);
       this.hud.showToast(
         this.settings.autoTileStreaming
           ? 'Auto-nalaganje vklopljeno'
@@ -1559,6 +1599,32 @@ class CyclingComputerApp {
       </div>
 
       <div class="panel-section">
+        <div class="panel-section-title">Barometer (Android APK · Pixel 8)</div>
+        ${(() => {
+          const b = this.barometer.getState();
+          if (b.nativePlatform && b.available) {
+            const hpaText =
+              b.pressureHpa !== null
+                ? `${formatSlNumber(b.pressureHpa, 1)} hPa`
+                : 'Čakam odčitek…';
+            return `
+              <div class="btn-row">
+                <button class="btn ${this.settings.useBarometer ? 'green' : ''}" id="baro-toggle-btn" type="button">
+                  Barometer + LiDAR fuzija: ${this.settings.useBarometer ? 'DA' : 'NE'}
+                </button>
+              </div>
+              <div class="status-note ok">
+                Strojni senzor aktiven (${b.sensorName ?? 'TYPE_PRESSURE'}) · ${hpaText}. Med vožnjo (&gt; 3,5 km/h) združuje barometer (trenutni naklon) in LiDAR (profil naprej).
+              </div>`;
+          }
+          if (b.nativePlatform && !b.available) {
+            return `<div class="status-note">Ta naprava nima vgrajenega barometra — naklon se računa 100 % iz Mapterhorn LiDAR višin.</div>`;
+          }
+          return `<div class="status-note">V spletnem brskalniku (PWA) barometer ni dostopen; uporablja se Mapterhorn LiDAR. Za strojni barometer namesti Android <strong>.apk</strong> iz GitHub Releases.</div>`;
+        })()}
+      </div>
+
+      <div class="panel-section">
         <div class="panel-section-title">Srčni utrip (BLE 0x180D)</div>
         <div class="btn-row">
           <button class="btn ${hrState.connected ? 'danger' : 'primary'}" id="hr-ble-btn" type="button">
@@ -1580,7 +1646,7 @@ class CyclingComputerApp {
             ${this.wakeLock.isActive() ? '☀ Zaslon ostane buden' : 'Aktiviraj Wake Lock'}
           </button>
         </div>
-        <div class="status-note">Vrhomer v2.4 · Mapterhorn LiDAR (~3,5 m) · več poti + klik na zemljevidu · samodejni preračun + lokalno učenje poti.</div>
+        <div class="status-note">Vrhomer v2.5 · Android APK (Barometer + BLE HR) &amp; PWA · Mapterhorn LiDAR · samodejni preračun + učenje poti.</div>
       </div>
     `;
 
@@ -1673,6 +1739,18 @@ class CyclingComputerApp {
     drawer.querySelector('#clear-learned-btn')?.addEventListener('click', async () => {
       await this.rideHistory.clear();
       this.hud.showToast('Naučene poti počiščene');
+      this.renderDrawer();
+    });
+
+    drawer.querySelector('#baro-toggle-btn')?.addEventListener('click', async () => {
+      this.settings.useBarometer = !this.settings.useBarometer;
+      saveSettings(this.settings);
+      await this.barometer.setEnabled(this.settings.useBarometer);
+      this.hud.showToast(
+        this.settings.useBarometer
+          ? 'Barometer + LiDAR fuzija vklopljena'
+          : 'Barometer izklopljen (samo LiDAR)'
+      );
       this.renderDrawer();
     });
 
