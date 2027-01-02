@@ -1,9 +1,16 @@
 import type { RoadTileData } from '../types';
 
 const DB_NAME = 'vrhomer-offline-db';
-const DB_VERSION = 3; // v3: počisti stare AWS DSM ploščice ob prehodu na Mapterhorn ARSO LiDAR DMR!
+const DB_VERSION = 5; // v5: dodan ride_heatmap za lokalno učenje priljubljenih poti
 const ROAD_TILES_STORE = 'road_tiles';
 const TERRAIN_TILES_STORE = 'terrain_tiles';
+const RIDE_HEATMAP_STORE = 'ride_heatmap';
+
+export interface RideHeatmapCellRecord {
+  key: string; // "latCell:lonCell"
+  count: number;
+  lastSeen: number;
+}
 
 interface TerrainTileRecord {
   key: string; // "z/x/y"
@@ -27,14 +34,17 @@ function openDb(): Promise<IDBDatabase> {
       const oldVersion = ev.oldVersion;
       if (!db.objectStoreNames.contains(ROAD_TILES_STORE)) {
         db.createObjectStore(ROAD_TILES_STORE, { keyPath: 'key' });
-      } else if (oldVersion < 3) {
-        // Ob prehodu na Mapterhorn LiDAR DMR počisti stare AWS DSM ploščice, da telefon takoj dobi čiste višine.
+      } else if (oldVersion < 4) {
+        // Ob prehodu na v2.3 počisti stare cestne ploščice, da dobijo interpolirane višine čez predore in mostove.
         req.transaction?.objectStore(ROAD_TILES_STORE).clear();
       }
       if (!db.objectStoreNames.contains(TERRAIN_TILES_STORE)) {
         db.createObjectStore(TERRAIN_TILES_STORE, { keyPath: 'key' });
       } else if (oldVersion < 3) {
         req.transaction?.objectStore(TERRAIN_TILES_STORE).clear();
+      }
+      if (!db.objectStoreNames.contains(RIDE_HEATMAP_STORE)) {
+        db.createObjectStore(RIDE_HEATMAP_STORE, { keyPath: 'key' });
       }
     };
   });
@@ -126,5 +136,39 @@ export async function clearAllOfflineTiles(): Promise<void> {
     tx.objectStore(TERRAIN_TILES_STORE).clear();
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('Brisanje predpomnilnika ni uspelo.'));
+  });
+}
+
+export async function loadRideHeatmapCells(): Promise<RideHeatmapCellRecord[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(RIDE_HEATMAP_STORE, 'readonly');
+    const req = tx.objectStore(RIDE_HEATMAP_STORE).getAll();
+    req.onsuccess = () => resolve((req.result as RideHeatmapCellRecord[]) ?? []);
+    req.onerror = () => reject(req.error ?? new Error('Branje naučenih poti ni uspelo.'));
+  });
+}
+
+export async function saveRideHeatmapBatch(records: RideHeatmapCellRecord[]): Promise<void> {
+  if (records.length === 0) return;
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(RIDE_HEATMAP_STORE, 'readwrite');
+    const store = tx.objectStore(RIDE_HEATMAP_STORE);
+    for (const r of records) {
+      store.put(r);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Shranjevanje naučenih poti ni uspelo.'));
+  });
+}
+
+export async function clearRideHeatmap(): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(RIDE_HEATMAP_STORE, 'readwrite');
+    tx.objectStore(RIDE_HEATMAP_STORE).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Brisanje naučenih poti ni uspelo.'));
   });
 }

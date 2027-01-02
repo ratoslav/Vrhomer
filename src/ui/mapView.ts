@@ -3,9 +3,10 @@ import type {
   GeoPoint,
   GpxRoute,
   MapBaseStyle,
+  ProfileInspectPoint,
   RoadGraph,
 } from '../types';
-import { gradeColor } from '../core/geo';
+import { formatDistanceShort, formatSlNumber, gradeColor } from '../core/geo';
 
 const TILE_SIZE = 256;
 const AUTO_RECENTER_MS = 6000; // 6 sekund neaktivnosti -> gladka vrnitev na GPS lokacijo
@@ -25,6 +26,22 @@ function worldPxToLatLon(x: number, y: number, zoom: number): GeoPoint {
   const n = Math.PI - (2 * Math.PI * y) / scale;
   const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
   return { lat, lon };
+}
+
+function pointToSegDistPx(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
 }
 
 function getHighwayStyle(highway: string): { width: number; color: string; dashed?: boolean } {
@@ -108,6 +125,14 @@ export class MapView {
 
   private activePointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist = 0;
+  private tapCandidate: { id: number; startX: number; startY: number } | null = null;
+  private lastCameraState: {
+    anchorX: number;
+    anchorY: number;
+    rotRad: number;
+    camWorldX: number;
+    camWorldY: number;
+  } | null = null;
 
   // Predfiltrirane ploščice (filter se izvede SAMO ENKRAT ob prenosu -> ogromen prihranek GPU baterije!)
   private tileCache = new Map<string, HTMLCanvasElement | null>();
@@ -118,21 +143,27 @@ export class MapView {
   private fallbackCenter: GeoPoint = { lat: 45.956, lon: 13.6484 };
   private lastGraph: RoadGraph | null = null;
   private lastGpx: GpxRoute | null = null;
+  private alternativeRoutes: GpxRoute[] = [];
+  private altBadgePoints: Array<GeoPoint | null> = [];
+  private inspectPoint: ProfileInspectPoint | null = null;
   private smoothHeadingRad: number | null = null;
 
   private onFreePanChange?: (isFreePan: boolean) => void;
   private onZoomChange?: (zoom: number) => void;
+  private onSelectAlternativeRoute?: (index: number) => void;
 
   constructor(
     canvas: HTMLCanvasElement,
     callbacks?: {
       onFreePanChange?: (isFreePan: boolean) => void;
       onZoomChange?: (zoom: number) => void;
+      onSelectAlternativeRoute?: (index: number) => void;
     }
   ) {
     this.canvas = canvas;
     this.onFreePanChange = callbacks?.onFreePanChange;
     this.onZoomChange = callbacks?.onZoomChange;
+    this.onSelectAlternativeRoute = callbacks?.onSelectAlternativeRoute;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Map Canvas 2D context ni na voljo.');
     this.ctx = ctx;
@@ -197,6 +228,58 @@ export class MapView {
 
   setAnchorYRatio(ratio: number): void {
     this.anchorYRatio = Math.max(0.25, Math.min(0.8, ratio));
+    this.redraw();
+  }
+
+  setAlternativeRoutes(routes: GpxRoute[]): void {
+    this.alternativeRoutes = routes;
+    this.recomputeAltBadges();
+    this.redraw();
+  }
+
+  private recomputeAltBadges(): void {
+    const active = this.lastGpx;
+    this.altBadgePoints = this.alternativeRoutes.map((alt) => {
+      if (!alt || alt === active || alt.points.length < 3) return null;
+      const pts = alt.points;
+      const iStart = Math.max(1, Math.floor(pts.length * 0.16));
+      const iEnd = Math.min(pts.length - 2, Math.floor(pts.length * 0.84));
+      if (!active || active.points.length < 2) {
+        const mid = pts[Math.floor(pts.length * 0.5)];
+        return { lat: mid.lat, lon: mid.lon };
+      }
+      // Najdi točko na alternativi, ki je najbolj ločena od aktivne poti (kot Google Maps oznaka!)
+      const activeStride = Math.max(1, Math.floor(active.points.length / 40));
+      const altStride = Math.max(1, Math.floor((iEnd - iStart) / 28));
+      let bestPt = pts[Math.floor((iStart + iEnd) * 0.5)];
+      let bestMinSq = -1;
+      for (let i = iStart; i <= iEnd; i += altStride) {
+        const p = pts[i];
+        let minSq = Infinity;
+        for (let j = 0; j < active.points.length; j += activeStride) {
+          const q = active.points[j];
+          const dLat = p.lat - q.lat;
+          const dLon = (p.lon - q.lon) * 0.7;
+          const sq = dLat * dLat + dLon * dLon;
+          if (sq < minSq) minSq = sq;
+        }
+        if (minSq > bestMinSq) {
+          bestMinSq = minSq;
+          bestPt = p;
+        }
+      }
+      return { lat: bestPt.lat, lon: bestPt.lon };
+    });
+  }
+
+  /** Prikaže točko iz drsenja po profilu neposredno na zemljevidu in centrira nanjo. */
+  setInspectPoint(point: ProfileInspectPoint | null): void {
+    this.inspectPoint = point;
+    if (point) {
+      this.enterFreePan();
+      this.panCenter = { lat: point.lat, lon: point.lon };
+      this.scheduleAutoRecenter();
+    }
     this.redraw();
   }
 
@@ -289,6 +372,11 @@ export class MapView {
     el.addEventListener('pointerdown', (e) => {
       el.setPointerCapture(e.pointerId);
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.activePointers.size === 1) {
+        this.tapCandidate = { id: e.pointerId, startX: e.clientX, startY: e.clientY };
+      } else {
+        this.tapCandidate = null;
+      }
       if (this.activePointers.size === 2) {
         const pts = Array.from(this.activePointers.values());
         this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -300,6 +388,12 @@ export class MapView {
       if (!prev) return;
 
       const curr = { x: e.clientX, y: e.clientY };
+
+      if (this.tapCandidate && this.tapCandidate.id === e.pointerId) {
+        if (Math.hypot(curr.x - this.tapCandidate.startX, curr.y - this.tapCandidate.startY) > 9) {
+          this.tapCandidate = null;
+        }
+      }
 
       if (this.activePointers.size === 1) {
         const dx = curr.x - prev.x;
@@ -327,9 +421,18 @@ export class MapView {
     });
 
     const endPointer = (e: PointerEvent) => {
+      const isCleanTap =
+        e.type === 'pointerup' &&
+        this.tapCandidate !== null &&
+        this.tapCandidate.id === e.pointerId &&
+        this.activePointers.size === 1;
+      this.tapCandidate = null;
       this.activePointers.delete(e.pointerId);
       if (this.activePointers.size < 2) {
         this.lastPinchDist = 0;
+      }
+      if (isCleanTap) {
+        this.trySelectAlternativeAtClientPoint(e.clientX, e.clientY);
       }
       if (this.freePan && this.activePointers.size === 0) {
         this.scheduleAutoRecenter();
@@ -364,14 +467,86 @@ export class MapView {
     this.redraw();
   }
 
+  private trySelectAlternativeAtClientPoint(clientX: number, clientY: number): void {
+    if (
+      !this.onSelectAlternativeRoute ||
+      this.alternativeRoutes.length < 2 ||
+      !this.lastCameraState
+    ) {
+      return;
+    }
+
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const cam = this.lastCameraState;
+
+    const dx = sx - cam.anchorX;
+    const dy = sy - cam.anchorY;
+    const cos = Math.cos(-cam.rotRad);
+    const sin = Math.sin(-cam.rotRad);
+    const tapWorldX = cam.camWorldX + dx * cos - dy * sin;
+    const tapWorldY = cam.camWorldY + dx * sin + dy * cos;
+
+    const minDistToRoutePx = (route: GpxRoute | null): number => {
+      if (!route || route.points.length < 2) return Infinity;
+      const pts = route.points;
+      let best = Infinity;
+      let prev = latLonToWorldPx(pts[0].lat, pts[0].lon, this.zoom);
+      for (let i = 1; i < pts.length; i++) {
+        const curr = latLonToWorldPx(pts[i].lat, pts[i].lon, this.zoom);
+        const d = pointToSegDistPx(tapWorldX, tapWorldY, prev.x, prev.y, curr.x, curr.y);
+        if (d < best) best = d;
+        prev = curr;
+      }
+      return best;
+    };
+
+    const activeDistPx = minDistToRoutePx(this.lastGpx);
+    let bestIdx = -1;
+    let bestScore = Infinity;
+
+    for (let i = 0; i < this.alternativeRoutes.length; i++) {
+      const alt = this.alternativeRoutes[i];
+      if (!alt || alt === this.lastGpx) continue;
+
+      const badge = this.altBadgePoints[i];
+      let badgeDist = Infinity;
+      if (badge) {
+        const bp = latLonToWorldPx(badge.lat, badge.lon, this.zoom);
+        badgeDist = Math.hypot(tapWorldX - bp.x, tapWorldY - bp.y);
+      }
+
+      if (badgeDist <= 30 && badgeDist < bestScore) {
+        bestScore = badgeDist;
+        bestIdx = i;
+        continue;
+      }
+
+      const lineDist = minDistToRoutePx(alt);
+      if (lineDist <= 24 && lineDist + 4 < activeDistPx && lineDist < bestScore) {
+        bestScore = lineDist;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      this.onSelectAlternativeRoute(bestIdx);
+    }
+  }
+
   update(
     snap: ClimbSnapshot | null,
     graph: RoadGraph | null,
     gpx: GpxRoute | null
   ): void {
+    const gpxChanged = gpx !== this.lastGpx;
     this.lastSnapshot = snap;
     this.lastGraph = graph;
     this.lastGpx = gpx;
+    if (gpxChanged && this.alternativeRoutes.length > 0) {
+      this.recomputeAltBadges();
+    }
     this.redraw();
   }
 
@@ -466,6 +641,13 @@ export class MapView {
         : height * this.anchorYRatio;
 
     const camWorld = latLonToWorldPx(cameraPos.lat, cameraPos.lon, this.zoom);
+    this.lastCameraState = {
+      anchorX,
+      anchorY,
+      rotRad,
+      camWorldX: camWorld.x,
+      camWorldY: camWorld.y,
+    };
 
     ctx.save();
     ctx.translate(anchorX, anchorY);
@@ -606,7 +788,34 @@ export class MapView {
       }
     }
 
-    // 3) Celotna načrtovana ali GPX pot v ozadju
+    // 3a) Alternativne predlagane poti (klikni neposredno na črto ali oznako za preklop — kot Google Maps!)
+    if (this.alternativeRoutes.length > 1) {
+      for (let i = 0; i < this.alternativeRoutes.length; i++) {
+        const alt = this.alternativeRoutes[i];
+        if (!alt || alt === this.lastGpx || alt.points.length < 2) continue;
+
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+        ctx.lineWidth = 8.5;
+        ctx.beginPath();
+        alt.points.forEach((pt, idx) => {
+          const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
+          if (idx === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        ctx.stroke();
+
+        ctx.setLineDash([10, 6]);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+        ctx.lineWidth = 4.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 3b) Celotna načrtovana ali GPX pot v ozadju
     if (this.lastGpx && this.lastGpx.points.length > 1) {
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -682,10 +891,28 @@ export class MapView {
         }
       }
 
-      // 6) Zastavica dejanskega vrha klanca
+      // 6) Zastavica dejanskega vrha klanca in cilja
       if (snap.summitPoint) {
         this.drawSummitMarker(ctx, snap.summitPoint, rotRad);
       }
+      if (snap.destinationPoint) {
+        this.drawDestinationMarker(ctx, snap.destinationPoint, rotRad);
+      }
+    }
+
+    // 6a) Klikabilne oznake alternativnih poti (npr. "13,2 km") — kot Google Maps
+    if (this.alternativeRoutes.length > 1) {
+      for (let i = 0; i < this.alternativeRoutes.length; i++) {
+        const alt = this.alternativeRoutes[i];
+        const bp = this.altBadgePoints[i];
+        if (!alt || alt === this.lastGpx || !bp) continue;
+        this.drawAltRouteBadge(ctx, bp, `${formatSlNumber(alt.totalDist / 1000, 1)} km`, rotRad);
+      }
+    }
+
+    // 6b) Oznaka izbrane točke med drsenjem po višinskem profilu
+    if (this.inspectPoint) {
+      this.drawInspectPin(ctx, this.inspectPoint, rotRad);
     }
 
     // 7) Kolesarjeva dejanska GPS pozicija (v svetovnih koordinatah, da ostane na pravem mestu med pan-anjem!)
@@ -751,6 +978,111 @@ export class MapView {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('V', 0, 0.5);
+    ctx.restore();
+  }
+
+  private drawDestinationMarker(
+    ctx: CanvasRenderingContext2D,
+    dest: GeoPoint,
+    mapRotRad: number
+  ): void {
+    const p = latLonToWorldPx(dest.lat, dest.lon, this.zoom);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(-mapRotRad);
+
+    ctx.fillStyle = '#22c55e';
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#000000';
+    ctx.font = '900 11px Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('C', 0, 0.5);
+    ctx.restore();
+  }
+
+  private drawAltRouteBadge(
+    ctx: CanvasRenderingContext2D,
+    pt: GeoPoint,
+    text: string,
+    mapRotRad: number
+  ): void {
+    const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(-mapRotRad);
+
+    ctx.font = '800 11px Inter, sans-serif';
+    const tw = ctx.measureText(text).width;
+    const bw = tw + 14;
+    ctx.fillStyle = 'rgba(8, 22, 36, 0.94)';
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.roundRect(-bw / 2, -11, bw, 22, 11);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#e0f2fe';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 0, 0.5);
+    ctx.restore();
+  }
+
+  private drawInspectPin(
+    ctx: CanvasRenderingContext2D,
+    pt: ProfileInspectPoint,
+    mapRotRad: number
+  ): void {
+    const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(-mapRotRad);
+
+    // Zunanji sij
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.3)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 18, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Jasen cyan krogec
+    ctx.fillStyle = '#38bdf8';
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(0, 0, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Oznaka nad točko (razdalja · naklon %)
+    const text = `${formatDistanceShort(pt.distMeters)} · ${formatSlNumber(pt.gradePct, 1)} %`;
+    ctx.font = '800 11px Inter, sans-serif';
+    const tw = ctx.measureText(text).width;
+    const bw = tw + 12;
+    ctx.fillStyle = 'rgba(6, 14, 24, 0.94)';
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.roundRect(-bw / 2, -32, bw, 20, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#e0f2fe';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 0, -22);
     ctx.restore();
   }
 }

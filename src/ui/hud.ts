@@ -29,6 +29,7 @@ export interface HudCallbacks {
   onMapZoomChange: (zoom: number) => void;
   onProfileZoomStep: (direction: 'in' | 'out') => void;
   onProfileCycle: () => void;
+  onSelectAlternativeRoute: (index: number) => void;
 }
 
 const PROFILE_RANGE_LABELS: Record<string, string> = {
@@ -37,6 +38,7 @@ const PROFILE_RANGE_LABELS: Record<string, string> = {
   '1500': '1,5 km',
   '3000': '3,0 km',
   summit: 'Cel klanec',
+  route: 'Do cilja',
 };
 
 const MAP_LAYOUT_LABELS: Record<MapLayout, string> = {
@@ -258,10 +260,6 @@ export class HudView {
     `;
 
     const eleCanvas = this.root.querySelector<HTMLCanvasElement>('#elevation-canvas')!;
-    this.chart = new ElevationChart(eleCanvas, (dir) => {
-      this.callbacks.onProfileZoomStep(dir);
-    });
-
     const recenterBtn = this.root.querySelector<HTMLButtonElement>('#map-recenter-btn')!;
     const mapCanvas = this.root.querySelector<HTMLCanvasElement>('#map-canvas')!;
     this.mapView = new MapView(mapCanvas, {
@@ -270,6 +268,18 @@ export class HudView {
       },
       onZoomChange: (zoom) => {
         this.callbacks.onMapZoomChange(zoom);
+      },
+      onSelectAlternativeRoute: (index) => {
+        this.callbacks.onSelectAlternativeRoute(index);
+      },
+    });
+
+    this.chart = new ElevationChart(eleCanvas, {
+      onPinchZoom: (dir) => {
+        this.callbacks.onProfileZoomStep(dir);
+      },
+      onInspectChange: (pt) => {
+        this.mapView.setInspectPoint(pt);
       },
     });
 
@@ -322,6 +332,7 @@ export class HudView {
     });
 
     this.els.recenterBtn.addEventListener('click', () => {
+      this.chart.clearInspect();
       this.mapView.recenterNow();
     });
 
@@ -350,11 +361,19 @@ export class HudView {
     this.mapView.setZoom(zoom, false);
   }
 
+  setAlternativeRoutes(routes: GpxRoute[]): void {
+    this.mapView.setAlternativeRoutes(routes);
+  }
+
   setProfileRangeLabel(mode: ProfileRangeMode): void {
     const label = PROFILE_RANGE_LABELS[String(mode)] ?? '1,5 km';
     this.els.profileRangePill.textContent = label;
     this.els.profileTitle.textContent =
-      mode === 'summit' ? 'Profil do vrha klanca' : `Profil naslednjih ${label}`;
+      mode === 'route'
+        ? 'Profil do cilja'
+        : mode === 'summit'
+          ? 'Profil do vrha klanca'
+          : `Profil naslednjih ${label}`;
   }
 
   getDrawerElement(): HTMLElement {
@@ -477,8 +496,8 @@ export class HudView {
     const gColor = grade >= 0 ? gradeColor(grade) : '#38bdf8';
     this.els.gradeVal.textContent = formatSlNumber(grade, 1);
     this.els.gradeVal.style.color = gColor;
-    this.els.heroGlow.style.background =
-      grade >= 0 ? gradeGlow(grade) : 'rgba(56, 189, 248, 0.2)';
+    const glowColor = grade >= 0 ? gradeGlow(grade) : 'rgba(56, 189, 248, 0.22)';
+    this.els.heroGlow.style.background = `radial-gradient(ellipse at 35% 50%, ${glowColor} 0%, rgba(0,0,0,0) 72%)`;
 
     const statusLabel =
       snap?.status === 'climb'

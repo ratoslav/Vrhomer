@@ -4,6 +4,7 @@ import type {
   NavTurnType,
   PlaceResult,
   RoadGraph,
+  RouteAlternative,
   RouteProfile,
   RouteTurnStep,
   TrackPoint,
@@ -12,10 +13,16 @@ import {
   bearingDeg,
   haversineMeters,
   lerp,
+  projectPointToSegment,
   smoothElevationsByDistance,
 } from './geo';
 import { enrichNodesWithElevation } from './elevation';
 import { detectClimbs } from './gpxParser';
+import {
+  fetchTunnelsAndBridgesInBbox,
+  type TunnelBridgeSegment,
+} from './overpass';
+import type { RideHistoryManager } from './rideHistory';
 
 const PHOTON_URL = 'https://photon.komoot.io/api/';
 const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
@@ -278,6 +285,76 @@ function findNearestDistOnPolyline(
   return { dist: bestDistMeters, index: bestIdx };
 }
 
+/**
+ * Za vse odseke poti, ki potekajo skozi OSM predor (tunnel=yes), pokrit prehod (covered=yes)
+ * ali čez most (bridge=yes), linearno interpolira višino od 30 m pred vhodom do 30 m za izhodom.
+ * To popolnoma odstrani lažne "hribe" nad predori (npr. kolesarski predor pod Kostanjevico!).
+ */
+function interpolateAcrossTunnelsAndBridges(
+  points: Array<GeoPoint & { dist: number }>,
+  elevations: number[],
+  segments: TunnelBridgeSegment[]
+): number[] {
+  const n = points.length;
+  if (n < 3 || segments.length === 0) return elevations.slice();
+
+  const onStructure = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const pt = points[i];
+    for (const seg of segments) {
+      // Hiter bbox predfilter (~180 m) pred točno projekcijo
+      const minLat = Math.min(seg.a.lat, seg.b.lat) - 0.0004;
+      const maxLat = Math.max(seg.a.lat, seg.b.lat) + 0.0004;
+      if (pt.lat < minLat || pt.lat > maxLat) continue;
+      const minLon = Math.min(seg.a.lon, seg.b.lon) - 0.0005;
+      const maxLon = Math.max(seg.a.lon, seg.b.lon) + 0.0005;
+      if (pt.lon < minLon || pt.lon > maxLon) continue;
+
+      const proj = projectPointToSegment(pt, seg.a, seg.b);
+      if (proj.distMeters <= 16) {
+        onStructure[i] = 1;
+        break;
+      }
+    }
+  }
+
+  // Razširi označbo še za 1 točko (~30–50 m) pred vhodom in za izhodom (portalni pas),
+  // da pobočje tik nad betonskim portalom predora ne ustvari lažne špice!
+  const masked = new Uint8Array(onStructure);
+  for (let i = 0; i < n; i++) {
+    if (onStructure[i]) {
+      if (i > 0) masked[i - 1] = 1;
+      if (i + 1 < n) masked[i + 1] = 1;
+    }
+  }
+
+  const out = elevations.slice();
+  let i = 0;
+  while (i < n) {
+    if (!masked[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && masked[j]) j++;
+
+    const anchorStart = Math.max(0, i - 1);
+    const anchorEnd = Math.min(n - 1, j);
+    const totalSpan = Math.max(1e-6, points[anchorEnd].dist - points[anchorStart].dist);
+    const eStart = out[anchorStart];
+    const eEnd = out[anchorEnd];
+
+    for (let k = anchorStart + 1; k < anchorEnd; k++) {
+      const t = (points[k].dist - points[anchorStart].dist) / totalSpan;
+      out[k] = lerp(eStart, eEnd, t);
+    }
+
+    i = j;
+  }
+
+  return out;
+}
+
 async function buildRouteWithElevation(
   name: string,
   rawCoords: GeoPoint[],
@@ -286,52 +363,78 @@ async function buildRouteWithElevation(
   smoothWindowMeters: number,
   onProgress: (message: string, percent: number) => void,
   signal?: AbortSignal,
-  prebuiltElevations?: number[]
+  fallbackElevations?: number[],
+  preferPrebuilt = false,
+  tunnelBridgeSegments: TunnelBridgeSegment[] = []
 ): Promise<GpxRoute> {
-  const resampled = resamplePolyline(rawCoords, 55);
+  const resampled = resamplePolyline(rawCoords, 50);
   if (resampled.length < 2) {
     throw new Error('Izračunana pot je prekratka.');
   }
 
-  let rawEles: number[];
-  if (prebuiltElevations && prebuiltElevations.length === rawCoords.length) {
-    // Za offline graf že imamo višine iz IndexedDB.
+  let rawEles: number[] | null = null;
+
+  const interpolateFallback = (): number[] | null => {
+    if (!fallbackElevations || fallbackElevations.length !== rawCoords.length) {
+      return null;
+    }
     const cum: number[] = [0];
     for (let i = 1; i < rawCoords.length; i++) {
       cum.push(cum[i - 1] + haversineMeters(rawCoords[i - 1], rawCoords[i]));
     }
     let idx = 0;
-    rawEles = resampled.map((p) => {
+    return resampled.map((p) => {
       while (idx + 1 < cum.length - 1 && cum[idx + 1] < p.dist) idx++;
       const span = Math.max(1e-6, cum[idx + 1] - cum[idx]);
       const t = Math.max(0, Math.min(1, (p.dist - cum[idx]) / span));
-      return lerp(prebuiltElevations[idx], prebuiltElevations[idx + 1], t);
+      return lerp(fallbackElevations[idx], fallbackElevations[idx + 1], t);
     });
-  } else {
-    onProgress(`Dodajam višine 0 % (${resampled.length} točk)…`, 35);
+  };
+
+  if (preferPrebuilt) {
+    rawEles = interpolateFallback();
+  }
+
+  // Vedno poskusi Mapterhorn ARSO LiDAR / TINITALY DMR (~3,5 m, goli teren brez streh in dreves!)
+  if (!rawEles) {
+    onProgress('Dodajam LiDAR višine (Mapterhorn)…', 55);
     const fakeNodes = resampled.map((p, i) => ({
       id: String(i),
       lat: p.lat,
       lon: p.lon,
-      ele: 0,
+      ele: Number.NaN,
     }));
     await enrichNodesWithElevation(
       fakeNodes,
-      (pct, done, total) => {
-        onProgress(
-          `Dodajam višine ${pct} % (${done}/${total})…`,
-          35 + Math.round(pct * 0.58)
-        );
+      (pct) => {
+        onProgress(`Dodajam LiDAR višine ${pct} %…`, 55 + Math.round(pct * 0.35));
       },
       signal
     );
-    rawEles = fakeNodes.map((n) => n.ele);
+    const validRatio =
+      fakeNodes.filter((n) => Number.isFinite(n.ele)).length / fakeNodes.length;
+    if (validRatio > 0.85) {
+      const fb = interpolateFallback();
+      rawEles = fakeNodes.map((n, i) =>
+        Number.isFinite(n.ele) ? n.ele : fb ? fb[i] : 0
+      );
+    } else {
+      rawEles = interpolateFallback() ?? fakeNodes.map((n) => (Number.isFinite(n.ele) ? n.ele : 0));
+    }
   }
 
   const distances = resampled.map((p) => p.dist);
-  // Realno okno glajenja (60–85 m) ohrani prave strmine klancev (npr. Miren -> Cerje).
+  // 1) Najprej točno izravnaj vse OSM predore (tunnel=yes), pokrite prehode in mostove!
+  const tunnelCleaned = interpolateAcrossTunnelsAndBridges(
+    resampled,
+    rawEles,
+    tunnelBridgeSegments
+  );
+  // 2) Varnostna mreža za morebitne neoznačene predore/nadvoze
+  const cleanedEles = flattenTunnelBridgeSpikes(distances, tunnelCleaned);
+  // 3) Realno okno glajenja (60–85 m) ohrani prave strmine klancev (npr. Miren -> Cerje).
   const clampedWindow = Math.max(55, Math.min(90, smoothWindowMeters));
-  const smoothedEles = smoothElevationsByDistance(distances, rawEles, clampedWindow);
+  const smoothedEles = smoothElevationsByDistance(distances, cleanedEles, clampedWindow);
 
   const points: TrackPoint[] = [];
   let totalGain = 0;
@@ -397,63 +500,318 @@ interface BRouterResponse {
   }>;
 }
 
-export async function calculateCyclingRoute(params: {
+interface BRouterCandidate {
+  coords: GeoPoint[];
+  fallbackEles?: number[];
+  label: string;
+  viaGuided?: boolean;
+}
+
+async function fetchBRouterCandidate(
+  start: PlaceResult,
+  end: PlaceResult,
+  profile: RouteProfile,
+  alternativeIdx: number,
+  label: string,
+  signal?: AbortSignal,
+  via?: GeoPoint
+): Promise<BRouterCandidate | null> {
+  const lonlats = via
+    ? `${start.lon.toFixed(6)},${start.lat.toFixed(6)}|${via.lon.toFixed(6)},${via.lat.toFixed(6)}|${end.lon.toFixed(6)},${end.lat.toFixed(6)}`
+    : `${start.lon.toFixed(6)},${start.lat.toFixed(6)}|${end.lon.toFixed(6)},${end.lat.toFixed(6)}`;
+  const bUrl = `${BROUTER_URL}?lonlats=${lonlats}&profile=${profile}&alternativeidx=${alternativeIdx}&format=geojson`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const bRes = await fetch(bUrl, { signal });
+      if (!bRes.ok) {
+        // BRouter včasih vrne začasen thread-priority-watchdog (400/500) -> en kratek ponovni poskus
+        if (attempt === 0 && (bRes.status === 400 || bRes.status >= 500)) {
+          await new Promise((r) => window.setTimeout(r, 450));
+          continue;
+        }
+        return null;
+      }
+      const txt = await bRes.text();
+      if (!txt.trim().startsWith('{')) {
+        if (attempt === 0) {
+          await new Promise((r) => window.setTimeout(r, 450));
+          continue;
+        }
+        return null;
+      }
+      const bJson = JSON.parse(txt) as BRouterResponse;
+      const rawCoords = bJson.features?.[0]?.geometry?.coordinates;
+      if (!rawCoords || rawCoords.length < 2) return null;
+      const coords: GeoPoint[] = rawCoords.map(([lon, lat]) => ({ lat, lon }));
+      const eles = rawCoords.map(([, , e]) =>
+        typeof e === 'number' && Number.isFinite(e) ? e : 0
+      );
+      return {
+        coords,
+        fallbackEles: eles.some((v) => v > 0) ? eles : undefined,
+        label,
+        viaGuided: Boolean(via),
+      };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (attempt === 0) {
+        await new Promise((r) => window.setTimeout(r, 450));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Zazna in zgladi očitne anomalije predorov/mostov v LiDAR/DEM profilu:
+ * če višina na kratkem odseku (< 700 m) nenadoma skoči navzgor (> 17 %) ali navzdol (< -17 %)
+ * in se nato takoj vrne nazaj na podobno raven (npr. predor pod hribom Kostanjevica),
+ * linearno poveže vhod in izhod predora.
+ */
+function flattenTunnelBridgeSpikes(
+  distances: number[],
+  elevations: number[]
+): number[] {
+  const n = distances.length;
+  if (n < 4) return elevations.slice();
+  const out = elevations.slice();
+
+  let i = 0;
+  while (i < n - 2) {
+    const dStep = distances[i + 1] - distances[i];
+    const grade = dStep > 5 ? ((out[i + 1] - out[i]) / dStep) * 100 : 0;
+
+    // Nenaden nemogoč skok navzgor (> 17 %, predor pod hribom) ali navzdol (< -17 %, viadukt nad globeljo)
+    if (Math.abs(grade) > 17) {
+      const sign = Math.sign(grade);
+      const startEle = out[i];
+      const startDist = distances[i];
+      let exitIdx = -1;
+
+      for (let j = i + 2; j < n; j++) {
+        const span = distances[j] - startDist;
+        if (span > 750) break;
+        const diffFromStart = out[j] - startEle;
+        // Ko se višina vrne nazaj proti vstopni ravni (zmeren naklon celotnega odseka < 8 %)
+        const overallGrade = (diffFromStart / span) * 100;
+        const prevDiff = out[j - 1] - startEle;
+        if (
+          Math.abs(overallGrade) < 8 &&
+          sign * prevDiff > 6 &&
+          sign * diffFromStart <= Math.abs(prevDiff) * 0.45
+        ) {
+          exitIdx = j;
+          break;
+        }
+      }
+
+      if (exitIdx > i + 1) {
+        const totalSpan = Math.max(1e-6, distances[exitIdx] - distances[i]);
+        const eStart = out[i];
+        const eEnd = out[exitIdx];
+        for (let k = i + 1; k < exitIdx; k++) {
+          const t = (distances[k] - distances[i]) / totalSpan;
+          out[k] = lerp(eStart, eEnd, t);
+        }
+        i = exitIdx;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  return out;
+}
+
+function areRoutesTooSimilar(a: GeoPoint[], b: GeoPoint[]): boolean {
+  if (a.length < 3 || b.length < 3) return false;
+  const midA = a[Math.floor(a.length / 2)];
+  const midB = b[Math.floor(b.length / 2)];
+  const q1A = a[Math.floor(a.length / 3)];
+  const q1B = b[Math.floor(b.length / 3)];
+  const q3A = a[Math.floor((a.length * 2) / 3)];
+  const q3B = b[Math.floor((b.length * 2) / 3)];
+  return (
+    haversineMeters(midA, midB) < 75 &&
+    haversineMeters(q1A, q1B) < 75 &&
+    haversineMeters(q3A, q3B) < 75
+  );
+}
+
+/**
+ * Izračuna več možnih kolesarskih poti A → B (do 3 različne alternative!),
+ * vse pa opremi s čistimi Mapterhorn ARSO LiDAR / TINITALY višinami (brez SRTM špic!).
+ */
+export async function calculateCyclingRouteAlternatives(params: {
   start: PlaceResult;
   end: PlaceResult;
   profile: RouteProfile;
   smoothWindowMeters: number;
   offlineGraph?: RoadGraph | null;
+  rideHistory?: RideHistoryManager | null;
   onProgress: (message: string, percent: number) => void;
   signal?: AbortSignal;
-}): Promise<GpxRoute> {
-  const { start, end, profile, smoothWindowMeters, onProgress, signal } = params;
+}): Promise<RouteAlternative[]> {
+  const { start, end, profile, smoothWindowMeters, rideHistory, onProgress, signal } = params;
   const profileLabel =
     profile === 'mtb' ? 'Gozd / MTB' : profile === 'trekking' ? 'Makadam' : 'Cesta';
-  onProgress(`Iščem pot (${profileLabel})…`, 18);
+  onProgress(`Iščem možne poti (${profileLabel})…`, 15);
 
   let lastError: unknown = null;
   const routeName = `${start.name} → ${end.name}`;
 
   if (navigator.onLine) {
-    // 1) BRouter (fastbike / trekking / mtb) — prava kolesarska/gozdna pot + gladke višine!
-    try {
-      const bUrl = `${BROUTER_URL}?lonlats=${start.lon.toFixed(6)},${start.lat.toFixed(6)}|${end.lon.toFixed(6)},${end.lat.toFixed(6)}&profile=${profile}&alternativeidx=0&format=geojson`;
-      const bRes = await fetch(bUrl, { signal });
-      if (bRes.ok) {
-        const bJson = (await bRes.json()) as BRouterResponse;
-        const rawCoords = bJson.features?.[0]?.geometry?.coordinates;
-        if (rawCoords && rawCoords.length >= 2) {
-          const coords: GeoPoint[] = rawCoords.map(([lon, lat]) => ({ lat, lon }));
-          const eles: number[] = rawCoords.map(([, , e]) =>
-            typeof e === 'number' && Number.isFinite(e) ? e : 0
-          );
-          const hasElevations = eles.some((v) => v > 0);
-          onProgress('Glajenje višinskega profila…', 72);
-          return buildRouteWithElevation(
-            routeName,
-            coords,
-            [],
-            'routed',
-            smoothWindowMeters,
-            onProgress,
-            signal,
-            hasElevations ? eles : undefined
-          );
-        }
-      }
-    } catch (err) {
-      lastError = err;
-      if (signal?.aborted) throw err;
+    // 1) Zaporedni BRouter klici z različnimi profili (alternativeidx=0 je hiter in ne sproži BRouter watchdog-a!).
+    //    Če ima uporabnik naučene priljubljene poti v tem koridorju, dodamo še vodeno BRouter pot skozi njegovo običajno traso!
+    const learnedVia = rideHistory?.findLearnedCorridorViaPoint(start, end) ?? null;
+
+    const plan: Array<{ prof: RouteProfile; alt: number; label: string; via?: GeoPoint }> = [];
+    if (learnedVia) {
+      const viaProf: RouteProfile = profile === 'fastbike' ? 'fastbike' : 'mtb';
+      plan.push({
+        prof: viaProf,
+        alt: 0,
+        label: '★ Tvoja običajna pot',
+        via: { lat: learnedVia.lat, lon: learnedVia.lon },
+      });
     }
 
-    // 2) Rezervni vir: OSRM bicycle + Open-Meteo batch višine
+    if (profile === 'trekking') {
+      plan.push(
+        { prof: 'trekking', alt: 0, label: 'Makadam' },
+        { prof: 'mtb', alt: 1, label: 'Kolesarska / poljska' },
+        { prof: 'mtb', alt: 0, label: 'Gozdna / poljska' },
+        { prof: 'fastbike', alt: 0, label: 'Cesta' }
+      );
+    } else if (profile === 'mtb') {
+      plan.push(
+        { prof: 'mtb', alt: 0, label: 'Gozd / MTB' },
+        { prof: 'mtb', alt: 1, label: 'Kolesarska / MTB' },
+        { prof: 'trekking', alt: 0, label: 'Makadam' },
+        { prof: 'fastbike', alt: 0, label: 'Cesta' }
+      );
+    } else {
+      plan.push(
+        { prof: 'fastbike', alt: 0, label: 'Cesta' },
+        { prof: 'trekking', alt: 0, label: 'Kolesarska' },
+        { prof: 'mtb', alt: 1, label: 'Poljska / bližnjica' },
+        { prof: 'fastbike', alt: 1, label: 'Cestna alternativa' }
+      );
+    }
+
+    const unique: BRouterCandidate[] = [];
+    const addIfUnique = (c: BRouterCandidate | null) => {
+      if (!c) return;
+      if (unique.some((u) => areRoutesTooSimilar(u.coords, c.coords))) return;
+      unique.push(c);
+    };
+
+    for (let i = 0; i < plan.length && unique.length < 3; i++) {
+      const step = plan[i];
+      if (i > 0) {
+        onProgress(`Iščem alternativo (${step.label})…`, 15 + i * 7);
+        await new Promise((r) => window.setTimeout(r, 180));
+      }
+      const cand = await fetchBRouterCandidate(
+        start,
+        end,
+        step.prof,
+        step.alt,
+        step.label,
+        signal,
+        step.via
+      );
+      addIfUnique(cand);
+    }
+
+    if (unique.length > 0) {
+      // En sam hiter (~200 ms) Overpass klic za vse predore/mostove v območju vseh alternativnih poti!
+      let south = Infinity;
+      let north = -Infinity;
+      let west = Infinity;
+      let east = -Infinity;
+      for (const u of unique) {
+        for (const p of u.coords) {
+          if (p.lat < south) south = p.lat;
+          if (p.lat > north) north = p.lat;
+          if (p.lon < west) west = p.lon;
+          if (p.lon > east) east = p.lon;
+        }
+      }
+      const tunnelSegs = await fetchTunnelsAndBridgesInBbox(
+        { south, west, north, east },
+        signal
+      ).catch(() => []);
+
+      const results: Array<RouteAlternative & { _rankScore: number; _origIdx: number }> = [];
+      for (let i = 0; i < unique.length; i++) {
+        const cand = unique[i];
+        const route = await buildRouteWithElevation(
+          routeName,
+          cand.coords,
+          [],
+          'routed',
+          smoothWindowMeters,
+          (msg, pct) => {
+            const base = Math.round((i / unique.length) * 75) + 20;
+            onProgress(`${msg} (${i + 1}/${unique.length})`, Math.min(96, base + Math.round(pct * 0.2)));
+          },
+          signal,
+          cand.fallbackEles,
+          false,
+          tunnelSegs
+        );
+        const affinity = rideHistory?.scoreRouteAffinity(route.points);
+        const affPct = affinity?.affinityPct ?? 0;
+        const avgWeight = affinity?.avgWeight ?? 0;
+        // Kombinirana ocena: odstotek pokritosti × logaritemska utež števila prevozov (pot prevožena 10× vedno zmaga nad 1×!)
+        const rankScore =
+          affPct >= 25 ? affPct * (1 + Math.log2(1 + avgWeight)) : 0;
+        results.push({
+          id: `alt-${i}`,
+          label: cand.label,
+          route,
+          affinityPct: affPct,
+          affinityRides: Math.round(avgWeight / 3),
+          isLearnedFavorite: Boolean(cand.viaGuided),
+          _rankScore: rankScore,
+          _origIdx: i,
+        });
+      }
+
+      // Razvrsti poti po pogostosti prevozov (najbolj prevožena pot na 1. mesto)
+      if (results.some((r) => r._rankScore > 0)) {
+        results.sort((a, b) => {
+          if (b._rankScore !== a._rankScore) return b._rankScore - a._rankScore;
+          return a._origIdx - b._origIdx;
+        });
+        if ((results[0].affinityPct ?? 0) >= 30) {
+          results[0].isLearnedFavorite = true;
+        }
+      }
+
+      return results.map((r, i) => ({
+        id: `alt-${i}`,
+        label: r.label.startsWith('★')
+          ? `Pot ${i + 1} · ${r.label}`
+          : `Pot ${i + 1} · ${r.label}`,
+        route: r.route,
+        affinityPct: r.affinityPct,
+        affinityRides: r.affinityRides,
+        isLearnedFavorite: r.isLearnedFavorite,
+      }));
+    }
+
+    // 2) Rezervni vir: OSRM bicycle (z alternatives=true) + Mapterhorn LiDAR višine
     onProgress('Poskušam rezervni usmerjevalnik (OSRM)…', 24);
     const coordPair = `${start.lon.toFixed(6)},${start.lat.toFixed(6)};${end.lon.toFixed(6)},${end.lat.toFixed(6)}`;
     let routeJson: OsrmRouteResponse | null = null;
 
     for (const base of OSRM_BIKE_ENDPOINTS) {
       try {
-        const url = `${base}/${coordPair}?overview=full&geometries=geojson&steps=true`;
+        const url = `${base}/${coordPair}?overview=full&geometries=geojson&steps=true&alternatives=true`;
         const res = await fetch(url, { signal });
         if (!res.ok) throw new Error(`Usmerjevalnik napaka (${res.status})`);
         const data = (await res.json()) as OsrmRouteResponse;
@@ -468,48 +826,76 @@ export async function calculateCyclingRoute(params: {
       }
     }
 
-    if (routeJson && routeJson.routes?.[0]?.geometry?.coordinates?.length) {
-      const r = routeJson.routes[0];
-      const coords: GeoPoint[] = r.geometry!.coordinates.map(([lon, lat]) => ({
-        lat,
-        lon,
-      }));
+    if (routeJson && routeJson.routes?.length) {
+      let south = Infinity;
+      let north = -Infinity;
+      let west = Infinity;
+      let east = -Infinity;
+      for (const r of routeJson.routes.slice(0, 3)) {
+        for (const [lon, lat] of r.geometry?.coordinates ?? []) {
+          if (lat < south) south = lat;
+          if (lat > north) north = lat;
+          if (lon < west) west = lon;
+          if (lon > east) east = lon;
+        }
+      }
+      const tunnelSegs = Number.isFinite(south)
+        ? await fetchTunnelsAndBridgesInBbox({ south, west, north, east }, signal).catch(
+            () => []
+          )
+        : [];
 
-      const turnSteps: RouteTurnStep[] = [];
-      const steps = r.legs?.[0]?.steps ?? [];
-      for (const st of steps) {
-        const m = st.maneuver;
-        if (!m?.location || m.type === 'depart') continue;
-        const mapped = mapOsrmManeuver(m.type, m.modifier);
-        if (!mapped) continue;
-        turnSteps.push({
-          distMeters: 0,
-          lon: m.location[0],
-          lat: m.location[1],
-          type: mapped.type,
-          title: mapped.title,
-          roadName: st.name?.trim() || undefined,
+      const results: RouteAlternative[] = [];
+      for (let idx = 0; idx < Math.min(3, routeJson.routes.length); idx++) {
+        const r = routeJson.routes[idx];
+        if (!r.geometry?.coordinates?.length) continue;
+        const coords: GeoPoint[] = r.geometry.coordinates.map(([lon, lat]) => ({
+          lat,
+          lon,
+        }));
+        const turnSteps: RouteTurnStep[] = [];
+        for (const st of r.legs?.[0]?.steps ?? []) {
+          const m = st.maneuver;
+          if (!m?.location || m.type === 'depart') continue;
+          const mapped = mapOsrmManeuver(m.type, m.modifier);
+          if (!mapped) continue;
+          turnSteps.push({
+            distMeters: 0,
+            lon: m.location[0],
+            lat: m.location[1],
+            type: mapped.type,
+            title: mapped.title,
+            roadName: st.name?.trim() || undefined,
+          });
+        }
+        const route = await buildRouteWithElevation(
+          routeName,
+          coords,
+          turnSteps,
+          'routed',
+          smoothWindowMeters,
+          onProgress,
+          signal,
+          undefined,
+          false,
+          tunnelSegs
+        );
+        results.push({
+          id: `osrm-${idx}`,
+          label: idx === 0 ? 'Pot 1 · Glavna' : `Pot ${idx + 1} · Alternativa`,
+          route,
         });
       }
-
-      return buildRouteWithElevation(
-        routeName,
-        coords,
-        turnSteps,
-        'routed',
-        smoothWindowMeters,
-        onProgress,
-        signal
-      );
+      if (results.length > 0) return results;
     }
   }
 
-  // Offline rezervna pot: A* po prenesenem cestnem grafu (IndexedDB).
+  // 3) Offline rezervna pot: A* po prenesenem offline grafu (IndexedDB).
   if (params.offlineGraph) {
     onProgress('Brez povezave — iščem pot po offline grafu…', 25);
     const offline = findOfflineGraphPath(params.offlineGraph, start, end);
     if (offline) {
-      return buildRouteWithElevation(
+      const route = await buildRouteWithElevation(
         `${start.name} → ${end.name} (offline)`,
         offline.coords,
         [],
@@ -517,14 +903,95 @@ export async function calculateCyclingRoute(params: {
         smoothWindowMeters,
         onProgress,
         signal,
-        offline.elevations
+        offline.elevations,
+        true
       );
+      return [{ id: 'offline-0', label: 'Offline pot', route }];
     }
   }
 
   throw lastError instanceof Error
     ? lastError
-    : new Error('Izračun poti ni uspel. Preverite povezavo ali prenesite lokalni graf.');
+    : new Error('Izračun poti ni uspel. Preverite povezavo ali shranjene offline ploščice.');
+}
+
+/**
+ * Hiter enojni preračun poti od trenutne GPS lokacije do cilja (za samodejni Auto-Reroute).
+ */
+export async function calculateQuickReroute(params: {
+  from: GeoPoint;
+  end: PlaceResult;
+  profile: RouteProfile;
+  smoothWindowMeters: number;
+  offlineGraph?: RoadGraph | null;
+  signal?: AbortSignal;
+}): Promise<GpxRoute> {
+  const { from, end, profile, smoothWindowMeters, offlineGraph, signal } = params;
+  const startPlace: PlaceResult = {
+    name: 'Trenutna lokacija',
+    subtitle: `${from.lat.toFixed(4)}, ${from.lon.toFixed(4)}`,
+    lat: from.lat,
+    lon: from.lon,
+  };
+  const routeName = `Nova pot → ${end.name}`;
+  const noop = () => {};
+
+  if (navigator.onLine) {
+    const cand =
+      (await fetchBRouterCandidate(startPlace, end, profile, 0, 'Preračunana pot', signal)) ??
+      (profile !== 'mtb'
+        ? await fetchBRouterCandidate(startPlace, end, 'mtb', 0, 'Preračunana pot', signal)
+        : null);
+
+    if (cand) {
+      let south = Infinity;
+      let north = -Infinity;
+      let west = Infinity;
+      let east = -Infinity;
+      for (const p of cand.coords) {
+        if (p.lat < south) south = p.lat;
+        if (p.lat > north) north = p.lat;
+        if (p.lon < west) west = p.lon;
+        if (p.lon > east) east = p.lon;
+      }
+      const tunnelSegs = Number.isFinite(south)
+        ? await fetchTunnelsAndBridgesInBbox({ south, west, north, east }, signal).catch(
+            () => []
+          )
+        : [];
+      return buildRouteWithElevation(
+        routeName,
+        cand.coords,
+        [],
+        'routed',
+        smoothWindowMeters,
+        noop,
+        signal,
+        cand.fallbackEles,
+        false,
+        tunnelSegs
+      );
+    }
+  }
+
+  if (offlineGraph) {
+    const offline = findOfflineGraphPath(offlineGraph, from, end);
+    if (offline) {
+      return buildRouteWithElevation(
+        `${routeName} (offline)`,
+        offline.coords,
+        [],
+        'offline-routed',
+        smoothWindowMeters,
+        noop,
+        signal,
+        offline.elevations,
+        true
+      );
+    }
+  }
+
+  throw new Error('Samodejni preračun poti trenutno ni uspel.');
 }
 
 function findNearestNodeId(graph: RoadGraph, point: GeoPoint): string | null {

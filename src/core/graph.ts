@@ -166,6 +166,7 @@ export interface RawWayInput {
   highway: string;
   name?: string;
   oneway?: 'yes' | '-1' | 'no';
+  isTunnelOrBridge?: boolean;
 }
 
 /**

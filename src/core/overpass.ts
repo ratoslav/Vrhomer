@@ -1,5 +1,74 @@
-import type { RoadTileData } from '../types';
+import type { GeoPoint, RoadTileData } from '../types';
 import { simplifyWaysAndBuildGraph, type RawWayInput } from './graph';
+
+export interface TunnelBridgeSegment {
+  a: GeoPoint;
+  b: GeoPoint;
+}
+
+/**
+ * Hitro (~200 ms) prenese SAMO predore (tunnel), mostove (bridge) in pokrite prehode (covered)
+ * v pravokotniku poti, da lahko pri načrtovanih poteh (Cilj / Pot) popolnoma odstranimo
+ * lažne "hribe" nad predori in "luknje" pod mostovi.
+ */
+export async function fetchTunnelsAndBridgesInBbox(
+  bounds: { south: number; west: number; north: number; east: number },
+  signal?: AbortSignal
+): Promise<TunnelBridgeSegment[]> {
+  const pad = 0.002;
+  const bbox = `${(bounds.south - pad).toFixed(5)},${(bounds.west - pad).toFixed(5)},${(bounds.north + pad).toFixed(5)},${(bounds.east + pad).toFixed(5)}`;
+
+  const query = `
+[out:json][timeout:15];
+(
+  way["highway"]["tunnel"]["tunnel"!="no"](${bbox});
+  way["highway"]["bridge"]["bridge"!="no"](${bbox});
+  way["highway"]["covered"]["covered"!="no"](${bbox});
+);
+out body;
+>;
+out skel qt;
+`.trim();
+
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+        body: `data=${encodeURIComponent(query)}`,
+        signal,
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as OverpassResponse;
+      if (!Array.isArray(json.elements)) continue;
+
+      const nodeMap = new Map<number, GeoPoint>();
+      for (const el of json.elements) {
+        if (el.type === 'node' && el.lat !== undefined && el.lon !== undefined) {
+          nodeMap.set(el.id, { lat: el.lat, lon: el.lon });
+        }
+      }
+
+      const segs: TunnelBridgeSegment[] = [];
+      for (const el of json.elements) {
+        if (el.type !== 'way' || !Array.isArray(el.nodes) || el.nodes.length < 2) {
+          continue;
+        }
+        for (let i = 0; i < el.nodes.length - 1; i++) {
+          const a = nodeMap.get(el.nodes[i]);
+          const b = nodeMap.get(el.nodes[i + 1]);
+          if (a && b) segs.push({ a, b });
+        }
+      }
+      return segs;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  }
+  return [];
+}
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
@@ -59,11 +128,17 @@ interface OverpassResponse {
  * Prenese eno 5 x 5 km ploščico z VSEMI cestami, stranskimi cestami,
  * makadami (track), kolesarskimi stezami (cycleway) in gozdnimi potmi (path).
  */
+export interface FetchedRoadTileResult {
+  tile: RoadTileData;
+  /** Zaporedja vozlišč (od vhoda do izhoda) za predore in mostove, kjer se višina linearno interpolira. */
+  tunnelBridgeChains: string[][];
+}
+
 export async function fetchRoadTileFromOverpass(
   tx: number,
   ty: number,
   signal?: AbortSignal
-): Promise<RoadTileData> {
+): Promise<FetchedRoadTileResult> {
   const b = roadTileBounds(tx, ty);
   // Rahel 120 m preklop na robu, da se ceste med sosednjimi ploščicami popolnoma povežejo.
   const padLat = 0.0012;
@@ -134,12 +209,18 @@ out skel qt;
       }
       if (tags['oneway:bicycle'] === 'no') oneway = 'no';
 
+      const isTunnelOrBridge =
+        (tags.tunnel !== undefined && tags.tunnel !== 'no') ||
+        (tags.bridge !== undefined && tags.bridge !== 'no') ||
+        (tags.covered !== undefined && tags.covered !== 'no');
+
       ways.push({
         id: String(el.id),
         nodeIds: el.nodes.map(String),
         highway,
         name: tags.name || tags.ref || undefined,
         oneway,
+        isTunnelOrBridge,
       });
     }
   }
@@ -157,12 +238,23 @@ out skel qt;
     { maxSpacingMeters: 55, angleThresholdDeg: 14 }
   );
 
+  const keptIds = new Set(serialized.nodes.map((n) => n.id));
+  const tunnelBridgeChains: string[][] = [];
+  for (const w of ways) {
+    if (!w.isTunnelOrBridge) continue;
+    const chain = w.nodeIds.filter((id) => keptIds.has(id));
+    if (chain.length >= 3) tunnelBridgeChains.push(chain);
+  }
+
   return {
-    key: `${tx}:${ty}`,
-    tx,
-    ty,
-    createdAt: Date.now(),
-    nodes: serialized.nodes,
-    edges: serialized.edges,
+    tile: {
+      key: `${tx}:${ty}`,
+      tx,
+      ty,
+      createdAt: Date.now(),
+      nodes: serialized.nodes,
+      edges: serialized.edges,
+    },
+    tunnelBridgeChains,
   };
 }

@@ -167,10 +167,12 @@ function getForwardOptions(
 }
 
 function pickDefaultEdge(
+  graph: RoadGraph,
   options: DirectedEdge[],
   arrivingBearing: number,
   currentRoadName?: string,
-  currentHighway?: string
+  currentHighway?: string,
+  getPointAffinity?: (lat: number, lon: number) => number
 ): DirectedEdge {
   if (options.length === 1) return options[0];
 
@@ -191,6 +193,23 @@ function pickDefaultEdge(
     if (prio === currPrio) score -= 12;
     else score -= prio * 2.5;
 
+    // Naučena osebna prednost: če po tem odcepu pogosto kolesariš, mu daj prednost!
+    if (getPointAffinity) {
+      const a = graph.nodes.get(edge.from);
+      const b = graph.nodes.get(edge.to);
+      if (a && b) {
+        const midLat = (a.lat + b.lat) * 0.5;
+        const midLon = (a.lon + b.lon) * 0.5;
+        const affinity = Math.max(
+          getPointAffinity(midLat, midLon),
+          getPointAffinity(b.lat, b.lon) * 0.9
+        );
+        if (affinity > 0.08) {
+          score -= affinity * 36;
+        }
+      }
+    }
+
     if (score < bestScore) {
       bestScore = score;
       best = edge;
@@ -203,7 +222,8 @@ function traceForward(
   graph: RoadGraph,
   startEdge: DirectedEdge,
   startT: number,
-  maxDistMeters: number
+  maxDistMeters: number,
+  getPointAffinity?: (lat: number, lon: number) => number
 ): ForwardTrace {
   const a = graph.nodes.get(startEdge.from)!;
   const b = graph.nodes.get(startEdge.to)!;
@@ -254,10 +274,12 @@ function traceForward(
     }
 
     const selected = pickDefaultEdge(
+      graph,
       options,
       arrivingBearing,
       currRoadName,
-      currHighway
+      currHighway,
+      getPointAffinity
     );
 
     if (options.length >= 2) {
@@ -439,11 +461,21 @@ function computeWindowGrade(
 
 function resolveProfileRangeMeters(
   mode: ProfileRangeMode,
-  summitDistMeters: number
+  summitDistMeters: number,
+  remainingRouteMeters = 0
 ): number {
+  if (mode === 'route') {
+    if (remainingRouteMeters >= 200) {
+      return Math.max(300, Math.ceil(remainingRouteMeters / 50) * 50);
+    }
+    if (summitDistMeters >= 200) {
+      return clamp(Math.ceil(summitDistMeters / 100) * 100, 500, 25000);
+    }
+    return 3000;
+  }
   if (mode === 'summit') {
     if (summitDistMeters >= 200) {
-      return clamp(Math.ceil(summitDistMeters / 100) * 100, 500, 15000);
+      return clamp(Math.ceil(summitDistMeters / 100) * 100, 500, 25000);
     }
     return DEFAULT_LOOKAHEAD_METERS;
   }
@@ -457,8 +489,15 @@ function buildLookaheadProfile(
   const maxForward = combinedPoints[combinedPoints.length - 1]?.dist ?? 0;
   const limit = Math.min(lookaheadMeters, maxForward);
   if (limit < 25) {
+    const c0 = interpolateCoordAtDist(combinedPoints, 0);
     return [
-      { distMeters: 0, ele: interpolateEle(combinedPoints, 0), gradePct: 0 },
+      {
+        distMeters: 0,
+        ele: interpolateEle(combinedPoints, 0),
+        gradePct: 0,
+        lat: c0.lat,
+        lon: c0.lon,
+      },
     ];
   }
 
@@ -466,17 +505,23 @@ function buildLookaheadProfile(
   const step = Math.max(15, Math.round(limit / 64));
   const samples: ProfileSample[] = [];
   for (let d = 0; d <= limit; d += step) {
+    const c = interpolateCoordAtDist(combinedPoints, d);
     samples.push({
       distMeters: d,
       ele: interpolateEle(combinedPoints, d),
       gradePct: computeWindowGrade(combinedPoints, d, CURRENT_GRADE_WINDOW),
+      lat: c.lat,
+      lon: c.lon,
     });
   }
   if (samples[samples.length - 1].distMeters < limit - 1) {
+    const c = interpolateCoordAtDist(combinedPoints, limit);
     samples.push({
       distMeters: limit,
       ele: interpolateEle(combinedPoints, limit),
       gradePct: computeWindowGrade(combinedPoints, limit, CURRENT_GRADE_WINDOW),
+      lat: c.lat,
+      lon: c.lon,
     });
   }
 
@@ -627,7 +672,7 @@ function traceBranchCoords(
       (e) => !seen.has(e.id)
     );
     if (opts.length === 0) break;
-    const nextEdge = pickDefaultEdge(opts, currBearing, edge.name, edge.highway);
+    const nextEdge = pickDefaultEdge(graph, opts, currBearing, edge.name, edge.highway);
     const nextNode = graph.nodes.get(nextEdge.to);
     if (!nextNode) break;
     coords.push({ lat: nextNode.lat, lon: nextNode.lon });
@@ -668,7 +713,7 @@ function summarizeBranchOption(
     const nextOpts = getForwardOptions(graph, currNodeId, currPrevId, currBearing)
       .filter((e) => !seen.has(e.id));
     if (nextOpts.length === 0) break;
-    const nextEdge = pickDefaultEdge(nextOpts, currBearing, edge.name, edge.highway);
+    const nextEdge = pickDefaultEdge(graph, nextOpts, currBearing, edge.name, edge.highway);
     const nextNode = graph.nodes.get(nextEdge.to);
     if (!nextNode) break;
     currDist += nextEdge.length;
@@ -855,6 +900,7 @@ export function evaluateGraphPosition(
     preferredEdgeId?: string;
     profileRange?: ProfileRangeMode;
     summitLockRef: { current: SummitLockState | null };
+    getPointAffinity?: (lat: number, lon: number) => number;
   }
 ): ClimbSnapshot | null {
   const match = matchPositionToGraph(
@@ -870,7 +916,13 @@ export function evaluateGraphPosition(
   if (!edge) return null;
 
   const backward = traceBackward(graph, edge, match.t, 150);
-  const forward = traceForward(graph, edge, match.t, MAX_SUMMIT_SCAN_METERS);
+  const forward = traceForward(
+    graph,
+    edge,
+    match.t,
+    MAX_SUMMIT_SCAN_METERS,
+    params.getPointAffinity
+  );
 
   const rawCombined: PathPoint[] = [
     ...backward.slice(0, -1),
@@ -1184,37 +1236,65 @@ export function evaluateGpxPosition(
     }
   }
 
+  const sampleCoordAtRoute = (targetD: number): GeoPoint => {
+    const clampedD = clamp(targetD, 0, route.totalDist);
+    let l = 0;
+    let r = pts.length - 1;
+    while (l + 1 < r) {
+      const m = (l + r) >> 1;
+      if (pts[m].dist <= clampedD) l = m;
+      else r = m;
+    }
+    const a = pts[l];
+    const b = pts[Math.min(l + 1, pts.length - 1)];
+    const s = b.dist - a.dist;
+    const rt = s > 1e-6 ? (clampedD - a.dist) / s : 0;
+    return { lat: lerp(a.lat, b.lat, rt), lon: lerp(a.lon, b.lon, rt) };
+  };
+
+  const summitSpanForProfile = activeClimb
+    ? remainingDistMeters
+    : nextClimb
+      ? Math.max(0, nextClimb.endDist - d)
+      : 0;
+  const remainingRouteMeters = Math.max(0, route.totalDist - d);
   const profileRangeMeters = resolveProfileRangeMeters(
     profileRange,
-    remainingDistMeters
+    summitSpanForProfile,
+    remainingRouteMeters
   );
-  const limit = Math.min(profileRangeMeters, route.totalDist - d);
-  const step = Math.max(15, Math.round(Math.max(100, limit) / 64));
+  const limit = Math.min(profileRangeMeters, remainingRouteMeters);
+  const targetSamples = limit > 5000 ? 140 : limit > 2500 ? 100 : 72;
+  const step = Math.max(15, Math.round(Math.max(100, limit) / targetSamples));
   const profile: ProfileSample[] = [];
   for (let offset = 0; offset <= limit; offset += step) {
+    const c = sampleCoordAtRoute(d + offset);
     profile.push({
       distMeters: offset,
       ele: sampleEleAtRoute(d + offset),
       gradePct: gradeAtRoute(d + offset),
+      lat: c.lat,
+      lon: c.lon,
     });
   }
   if (profile.length === 0 || profile[profile.length - 1].distMeters < Math.max(0, limit - 1)) {
+    const endOffset = Math.max(0, limit);
+    const c = sampleCoordAtRoute(d + endOffset);
     profile.push({
-      distMeters: Math.max(0, limit),
-      ele: sampleEleAtRoute(d + Math.max(0, limit)),
-      gradePct: gradeAtRoute(d + Math.max(0, limit)),
+      distMeters: endOffset,
+      ele: sampleEleAtRoute(d + endOffset),
+      gradePct: gradeAtRoute(d + endOffset),
+      lat: c.lat,
+      lon: c.lon,
     });
   }
 
-  // Izriši celoten aktivni klanec do DEJANSKEGA vrha (ali vsaj 4 km poti naprej)!
-  const overlayForward = Math.max(
-    4000,
-    activeClimb ? remainingDistMeters + 250 : 4000
-  );
+  // Izriši CELOTNO načrtovano / GPX pot obarvano po naklonu vse do cilja!
   const routeOverlay: RouteOverlayPoint[] = [];
   const ovStart = Math.max(0, d - 120);
-  const ovEnd = Math.min(route.totalDist, d + overlayForward);
-  const ovStep = overlayForward > 10000 ? 60 : 35;
+  const ovEnd = route.totalDist;
+  const ovSpan = Math.max(1, ovEnd - ovStart);
+  const ovStep = Math.max(35, Math.ceil(ovSpan / 600));
   for (let od = ovStart; od <= ovEnd; od += ovStep) {
     let l = 0;
     let r = pts.length - 1;
@@ -1231,6 +1311,15 @@ export function evaluateGpxPosition(
       lat: lerp(a.lat, b.lat, rt),
       lon: lerp(a.lon, b.lon, rt),
       gradePct: gradeAtRoute(od),
+    });
+  }
+  // Vedno zaključi točno na ciljni točki
+  if (pts.length > 0) {
+    const endPt = pts[pts.length - 1];
+    routeOverlay.push({
+      lat: endPt.lat,
+      lon: endPt.lon,
+      gradePct: gradeAtRoute(ovEnd),
     });
   }
 
@@ -1262,10 +1351,13 @@ export function evaluateGpxPosition(
   }
 
   let summitPoint: GeoPoint | null = null;
-  if (activeClimb) {
-    const summitCoord = pts.find((p) => p.dist >= activeClimb.endDist);
+  const climbForSummitMarker = activeClimb ?? nextClimb;
+  if (climbForSummitMarker) {
+    const summitCoord = pts.find((p) => p.dist >= climbForSummitMarker.endDist);
     if (summitCoord) summitPoint = { lat: summitCoord.lat, lon: summitCoord.lon };
   }
+  const destinationPoint: GeoPoint | null =
+    pts.length > 0 ? { lat: pts[pts.length - 1].lat, lon: pts[pts.length - 1].lon } : null;
 
   if (!nextTurn) {
     if (activeClimb) {
@@ -1311,6 +1403,7 @@ export function evaluateGpxPosition(
     routeOverlay,
     branchOverlays: [],
     summitPoint,
+    destinationPoint,
     activeClimbIndex,
     totalClimbs: route.climbs.length,
     climbName,

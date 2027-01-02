@@ -271,8 +271,68 @@ export class RoadTileManager {
     ty: number,
     signal?: AbortSignal
   ): Promise<RoadTileData> {
-    const tile = await fetchRoadTileFromOverpass(tx, ty, signal);
+    const { tile, tunnelBridgeChains } = await fetchRoadTileFromOverpass(
+      tx,
+      ty,
+      signal
+    );
     await enrichNodesWithElevation(tile.nodes, () => {}, signal);
+
+    // Za predore (tunnel=yes), pokrite prehode in mostove (bridge=yes) linearno interpoliraj višino
+    // od zunanjega vozlišča pred vhodom do zunanjega vozlišča za izhodom (prepreči vpliv stene nad portalom!).
+    if (tunnelBridgeChains.length > 0) {
+      const nodeById = new Map(tile.nodes.map((n) => [n.id, n]));
+      const chainNodeSet = new Set<string>();
+      for (const chain of tunnelBridgeChains) {
+        for (let i = 1; i < chain.length - 1; i++) chainNodeSet.add(chain[i]);
+      }
+
+      const adj = new Map<string, string[]>();
+      for (const e of tile.edges) {
+        let list = adj.get(e.from);
+        if (!list) {
+          list = [];
+          adj.set(e.from, list);
+        }
+        list.push(e.to);
+      }
+
+      const findOutsideAnchorEle = (portalId: string, insideNeighborId: string): number => {
+        const portal = nodeById.get(portalId);
+        if (!portal) return 0;
+        const neighbors = (adj.get(portalId) ?? []).filter(
+          (id) => id !== insideNeighborId && !chainNodeSet.has(id)
+        );
+        if (neighbors.length === 0) return portal.ele;
+        // Izberi zunanje vozlišče (nižjo vrednost pri predoru, da se izognemo pobočju nad portalom).
+        let sum = 0;
+        let count = 0;
+        for (const nid of neighbors) {
+          const n = nodeById.get(nid);
+          if (n) {
+            sum += n.ele;
+            count++;
+          }
+        }
+        return count > 0 ? Math.min(portal.ele, sum / count) : portal.ele;
+      };
+
+      for (const chain of tunnelBridgeChains) {
+        const startEle = findOutsideAnchorEle(chain[0], chain[1]);
+        const endEle = findOutsideAnchorEle(
+          chain[chain.length - 1],
+          chain[chain.length - 2]
+        );
+        const steps = chain.length - 1;
+        for (let i = 0; i <= steps; i++) {
+          const node = nodeById.get(chain[i]);
+          if (node) {
+            node.ele = startEle + ((endEle - startEle) * i) / steps;
+          }
+        }
+      }
+    }
+
     await saveRoadTile(tile);
     return tile;
   }

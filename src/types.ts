@@ -3,7 +3,7 @@ export type ActivePanel = 'ride' | 'route' | 'gpx' | 'download' | 'settings';
 export type MapLayout = 'off' | 'top' | 'split' | 'full';
 export type MapBaseStyle = 'cyclosm' | 'opentopo' | 'osm-dark';
 export type RouteProfile = 'fastbike' | 'trekking' | 'mtb';
-export type ProfileRangeMode = 500 | 1000 | 1500 | 3000 | 'summit';
+export type ProfileRangeMode = 500 | 1000 | 1500 | 3000 | 'summit' | 'route';
 
 export type NavTurnType =
   | 'straight'
@@ -148,6 +148,25 @@ export interface ProfileSample {
   distMeters: number;
   ele: number;
   gradePct: number;
+  lat: number;
+  lon: number;
+}
+
+export interface ProfileInspectPoint {
+  distMeters: number;
+  ele: number;
+  gradePct: number;
+  lat: number;
+  lon: number;
+}
+
+export interface RouteAlternative {
+  id: string;
+  label: string;
+  route: GpxRoute;
+  affinityPct?: number;
+  affinityRides?: number;
+  isLearnedFavorite?: boolean;
 }
 
 export interface JunctionMarker {
@@ -208,6 +227,7 @@ export interface ClimbSnapshot {
   routeOverlay: RouteOverlayPoint[];
   branchOverlays: BranchOverlay[];
   summitPoint?: GeoPoint | null;
+  destinationPoint?: GeoPoint | null;
   reachedBoundaryWhileClimbing?: boolean;
   activeClimbIndex: number;
   totalClimbs: number;
@@ -258,4 +278,6 @@ export interface AppSettings {
   mapTilesEnabled: boolean;
   autoTileStreaming: boolean;
   routeProfile: RouteProfile;
+  autoReroute: boolean;
+  learnFavoriteRoutes: boolean;
 }

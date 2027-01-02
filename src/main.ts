@@ -12,6 +12,7 @@ import type {
   PlaceResult,
   ProfileRangeMode,
   RoadGraph,
+  RouteAlternative,
   RouteProfile,
   TileCacheStats,
 } from './types';
@@ -22,7 +23,12 @@ import {
   type SummitLockState,
 } from './core/climbEngine';
 import { parseGpx } from './core/gpxParser';
-import { calculateCyclingRoute, searchPlaces } from './core/routing';
+import {
+  calculateCyclingRouteAlternatives,
+  calculateQuickReroute,
+  searchPlaces,
+} from './core/routing';
+import { RideHistoryManager } from './core/rideHistory';
 import { RoadTileManager } from './core/tileManager';
 import { GpsTracker, type GpsFix } from './core/gpsTracker';
 import { HeartRateManager } from './core/heartRate';
@@ -38,7 +44,7 @@ import { HudView } from './ui/hud';
 const SETTINGS_KEY = 'vrhomer-settings-v2';
 const LAST_POS_KEY = 'vrhomer-last-gps-v1';
 
-const PROFILE_RANGE_ORDER: ProfileRangeMode[] = [500, 1000, 1500, 3000, 'summit'];
+const PROFILE_RANGE_ORDER: ProfileRangeMode[] = [500, 1000, 1500, 3000, 'summit', 'route'];
 
 const MAP_LAYOUT_ORDER: MapLayout[] = ['off', 'top', 'split', 'full'];
 const MAP_LAYOUT_NAMES: Record<MapLayout, string> = {
@@ -94,6 +100,12 @@ function loadSettings(): AppSettings {
           parsed.routeProfile === 'mtb'
             ? parsed.routeProfile
             : 'trekking',
+        autoReroute:
+          typeof parsed.autoReroute === 'boolean' ? parsed.autoReroute : true,
+        learnFavoriteRoutes:
+          typeof parsed.learnFavoriteRoutes === 'boolean'
+            ? parsed.learnFavoriteRoutes
+            : true,
       };
     }
   } catch {
@@ -112,6 +124,8 @@ function loadSettings(): AppSettings {
     mapTilesEnabled: true,
     autoTileStreaming: true,
     routeProfile: 'trekking',
+    autoReroute: true,
+    learnFavoriteRoutes: true,
   };
 }
 
@@ -174,6 +188,7 @@ class CyclingComputerApp {
   };
 
   private tileManager: RoadTileManager;
+  private rideHistory: RideHistoryManager;
   private gps: GpsTracker;
   private hr: HeartRateManager;
   private wakeLock: WakeLockManager;
@@ -185,6 +200,12 @@ class CyclingComputerApp {
   private lastKnownPos: GeoPoint = loadLastKnownPos();
   private lastMatchedEdgeId: string | undefined;
   private summitLockRef: { current: SummitLockState | null } = { current: null };
+
+  // Samodejno preračunavanje poti (Auto-Reroute) ob skrenitvi s trase
+  private offRouteSinceMs: number | null = null;
+  private lastRerouteAtMs = 0;
+  private rerouteInFlight = false;
+  private rerouteAbort: AbortController | null = null;
 
   // Stanje ročnega prenosa Okolica (10 km / 20 km / koridor)
   private downloadRadiusKm: 10 | 20 = 10;
@@ -215,6 +236,8 @@ class CyclingComputerApp {
     message: '',
     percent: 0,
   };
+  private routeAlternatives: RouteAlternative[] = [];
+  private selectedAltIndex = 0;
 
   constructor(root: HTMLElement) {
     this.downloadCenterLat = this.lastKnownPos.lat;
@@ -235,6 +258,10 @@ class CyclingComputerApp {
       }
     });
     this.tileManager.setAutoStreaming(this.settings.autoTileStreaming);
+
+    this.rideHistory = new RideHistoryManager();
+    this.rideHistory.setEnabled(this.settings.learnFavoriteRoutes);
+    void this.rideHistory.init();
 
     this.hr = new HeartRateManager(() => {
       if (this.hud) this.evaluateAndRender();
@@ -280,7 +307,11 @@ class CyclingComputerApp {
         this.lastEvaluatedFix = fix;
         this.lastEvaluatedAtMs = nowMs;
 
+        // Pasivno učenje dejansko prevoženih poti (lokalno v IndexedDB)
+        this.rideHistory.recordLivePoint(fix.lat, fix.lon, fix.speedKmh);
+
         const snap = this.evaluateAndRender();
+        this.maybeAutoReroute(fix);
         void this.tileManager.updatePosition(
           fix.lat,
           fix.lon,
@@ -337,6 +368,9 @@ class CyclingComputerApp {
         const next = PROFILE_RANGE_ORDER[(idx + 1) % PROFILE_RANGE_ORDER.length];
         this.setProfileRange(next);
       },
+      onSelectAlternativeRoute: (index) => {
+        this.selectRouteAlternative(index);
+      },
     });
 
     this.hud.setFallbackCenter(this.lastKnownPos);
@@ -388,11 +422,13 @@ class CyclingComputerApp {
     saveSettings(this.settings);
     this.hud.setProfileRangeLabel(range);
     const label =
-      range === 'summit'
-        ? 'Cel klanec'
-        : range >= 1000
-          ? `${formatSlNumber(range / 1000, 1)} km`
-          : `${range} m`;
+      range === 'route'
+        ? 'Do cilja'
+        : range === 'summit'
+          ? 'Cel klanec'
+          : range >= 1000
+            ? `${formatSlNumber(range / 1000, 1)} km`
+            : `${range} m`;
     this.hud.showToast(`Profil: ${label}`);
     this.evaluateAndRender();
   }
@@ -440,6 +476,9 @@ class CyclingComputerApp {
       this.gpxRawXml = xmlText;
       this.gpxFileName = fileName;
       this.gpxRoute = route;
+      this.routeAlternatives = [];
+      this.selectedAltIndex = 0;
+      this.hud.setAlternativeRoutes([]);
       this.mode = 'gpx';
       this.summitLockRef.current = null;
       this.hud.showToast(`GPX naložen: ${formatClimbCount(route.climbs.length)}`);
@@ -562,6 +601,7 @@ class CyclingComputerApp {
           preferredEdgeId: this.lastMatchedEdgeId,
           profileRange: this.settings.profileRange,
           summitLockRef: this.summitLockRef,
+          getPointAffinity: (lat, lon) => this.rideHistory.getPointAffinity(lat, lon),
         });
         if (snap?.matchedEdgeId) {
           this.lastMatchedEdgeId = snap.matchedEdgeId;
@@ -668,6 +708,127 @@ class CyclingComputerApp {
     });
   }
 
+  /**
+   * Samodejno preračunavanje poti, če kolesar skrene z načrtovane poti (> 80 m):
+   * 1) Če je zapeljal na eno od alternativnih predlaganih poti (< 35 m), takoj preklopi brez klica strežnika.
+   * 2) Sicer po ~6,5 s izven trase (z 20 s premorom) samodejno preračuna novo pot do cilja.
+   */
+  private maybeAutoReroute(fix: GpsFix): void {
+    if (
+      !this.settings.autoReroute ||
+      this.mode !== 'gpx' ||
+      !this.gpxRoute ||
+      !this.routeEndPlace ||
+      (this.gpxRoute.sourceKind !== 'routed' &&
+        this.gpxRoute.sourceKind !== 'offline-routed')
+    ) {
+      this.offRouteSinceMs = null;
+      return;
+    }
+
+    if (fix.accuracyMeters > 48) return;
+
+    const matched = matchPositionToRoute(this.gpxRoute, fix.lat, fix.lon);
+
+    // 1) Takojšen preklop na eno od drugih predlaganih alternativ, če si zapeljal nanjo
+    if (matched.lateralDistMeters > 55 && this.routeAlternatives.length > 1) {
+      for (let i = 0; i < this.routeAlternatives.length; i++) {
+        if (i === this.selectedAltIndex) continue;
+        const altMatch = matchPositionToRoute(
+          this.routeAlternatives[i].route,
+          fix.lat,
+          fix.lon
+        );
+        if (altMatch.lateralDistMeters <= 35) {
+          this.offRouteSinceMs = null;
+          this.selectRouteAlternative(i, false);
+          this.hud.showToast(
+            `Preklopljeno na ${this.routeAlternatives[i].label}`
+          );
+          return;
+        }
+      }
+    }
+
+    if (matched.lateralDistMeters <= 80) {
+      this.offRouteSinceMs = null;
+      return;
+    }
+
+    const now = Date.now();
+    if (this.offRouteSinceMs === null) {
+      this.offRouteSinceMs = now;
+      return;
+    }
+
+    const elapsedOffMs = now - this.offRouteSinceMs;
+    const readyByTime = elapsedOffMs >= 6500;
+    const readyByFarMove = matched.lateralDistMeters > 140 && fix.speedKmh >= 5;
+    if (!readyByTime && !readyByFarMove) return;
+
+    if (this.rerouteInFlight || now - this.lastRerouteAtMs < 20_000) return;
+
+    this.rerouteInFlight = true;
+    this.lastRerouteAtMs = now;
+    this.offRouteSinceMs = null;
+    this.rerouteAbort?.abort();
+    this.rerouteAbort = new AbortController();
+    const targetEnd = this.routeEndPlace;
+
+    this.hud.showToast('Skrenil si s poti — preračunavam novo pot…');
+
+    void calculateQuickReroute({
+      from: { lat: fix.lat, lon: fix.lon },
+      end: targetEnd,
+      profile: this.settings.routeProfile,
+      smoothWindowMeters: this.settings.gpxSmoothWindowMeters,
+      offlineGraph: this.localGraph,
+      signal: this.rerouteAbort.signal,
+    })
+      .then((newRoute) => {
+        if (this.mode !== 'gpx' || this.routeEndPlace !== targetEnd) return;
+        this.gpxRoute = newRoute;
+        this.routeAlternatives = [
+          { id: 'reroute-0', label: 'Preračunana pot', route: newRoute },
+        ];
+        this.selectedAltIndex = 0;
+        this.summitLockRef.current = null;
+        this.hud.setAlternativeRoutes([newRoute]);
+        this.hud.showToast(
+          `Nova pot pripravljena (${formatSlNumber(newRoute.totalDist / 1000, 1)} km)`
+        );
+        this.evaluateAndRender();
+        if (this.activePanel === 'route') this.renderDrawer();
+      })
+      .catch(() => {
+        // tiho obdrži obstoječo pot, če ni signala in ni offline grafa
+      })
+      .finally(() => {
+        this.rerouteInFlight = false;
+      });
+  }
+
+  private selectRouteAlternative(index: number, learnSelection = true): void {
+    const alt = this.routeAlternatives[index];
+    if (!alt) return;
+    this.selectedAltIndex = index;
+    this.gpxRoute = alt.route;
+    this.gpxRawXml = null;
+    this.mode = 'gpx';
+    this.offRouteSinceMs = null;
+    this.summitLockRef.current = null;
+    this.hud.setAlternativeRoutes(this.routeAlternatives.map((a) => a.route));
+    if (learnSelection) {
+      // Blag signal učenja iz ročno izbrane alternativne poti
+      void this.rideHistory.recordRoutePoints(alt.route.points, 1);
+      this.hud.showToast(
+        `Izbrana ${alt.label} (${formatSlNumber(alt.route.totalDist / 1000, 1)} km)`
+      );
+    }
+    this.evaluateAndRender();
+    if (this.activePanel === 'route') this.renderDrawer();
+  }
+
   private async handleCalculateRoute(): Promise<void> {
     if (!this.routeStartPlace || !this.routeEndPlace) {
       this.hud.showToast('Izberite začetek in cilj.');
@@ -678,18 +839,19 @@ class CyclingComputerApp {
 
     this.routeProgress = {
       phase: 'roads',
-      message: 'Iščem pot…',
+      message: 'Iščem možne kolesarske poti…',
       percent: 12,
     };
     this.renderDrawer();
 
     try {
-      const route = await calculateCyclingRoute({
+      const alternatives = await calculateCyclingRouteAlternatives({
         start: this.routeStartPlace,
         end: this.routeEndPlace,
         profile: this.settings.routeProfile,
         smoothWindowMeters: this.settings.gpxSmoothWindowMeters,
         offlineGraph: this.localGraph,
+        rideHistory: this.rideHistory,
         signal: this.routeCalcAbort.signal,
         onProgress: (message, percent) => {
           this.routeProgress = { phase: 'elevation', message, percent };
@@ -697,10 +859,14 @@ class CyclingComputerApp {
         },
       });
 
+      this.routeAlternatives = alternatives;
+      this.selectedAltIndex = 0;
+      const route = alternatives[0].route;
       this.gpxRoute = route;
       this.gpxRawXml = null;
       this.mode = 'gpx';
       this.summitLockRef.current = null;
+      this.hud.setAlternativeRoutes(alternatives.map((a) => a.route));
 
       if (this.settings.mapLayout === 'off') {
         this.settings.mapLayout = 'split';
@@ -712,12 +878,18 @@ class CyclingComputerApp {
         saveSettings(this.settings);
       }
 
+      const countWord =
+        alternatives.length === 1
+          ? '1 pot'
+          : alternatives.length === 2
+            ? '2 predlagani poti'
+            : `${alternatives.length} predlagane poti`;
       this.routeProgress = {
         phase: 'done',
-        message: `Pot pripravljena: ${formatSlNumber(route.totalDist / 1000, 1)} km, +${Math.round(route.totalGain)} m, ${formatClimbCount(route.climbs.length)}.`,
+        message: `Najdeno: ${countWord} (Mapterhorn LiDAR višine). Izberi svojo pot spodaj:`,
         percent: 100,
       };
-      this.hud.showToast(`Pot pripravljena (${formatClimbCount(route.climbs.length)})`);
+      this.hud.showToast(`Najdeno: ${countWord}`);
       this.evaluateAndRender();
     } catch (err) {
       const msg =
@@ -845,13 +1017,49 @@ class CyclingComputerApp {
       </div>
 
       ${
+        this.routeAlternatives.length > 0
+          ? `
+        <div class="panel-section">
+          <div class="panel-section-title">Predlagane poti (${this.routeAlternatives.length}) — izberi eno</div>
+          <div class="list-stack">
+            ${this.routeAlternatives
+              .map((alt, idx) => {
+                const selected = idx === this.selectedAltIndex;
+                return `
+                  <button class="route-alt-card ${selected ? 'selected' : ''}" data-select-alt="${idx}" type="button">
+                    <div class="route-alt-top">
+                      <span class="route-alt-label">${alt.label}</span>
+                      <span class="route-alt-badge">${selected ? 'IZBRANA' : 'Izberi'}</span>
+                    </div>
+                    <div class="route-alt-meta tabular">
+                      ${formatSlNumber(alt.route.totalDist / 1000, 2)} km · +${Math.round(alt.route.totalGain)} m · ${
+                        alt.route.climbs.length > 0
+                          ? formatClimbCount(alt.route.climbs.length)
+                          : 'Brez večjih klancev'
+                      }${
+                        (alt.affinityPct ?? 0) >= 20
+                          ? (alt.affinityRides ?? 0) >= 2
+                            ? ` · ★ ${alt.affinityPct} % (${alt.affinityRides}×)`
+                            : ` · ★ ${alt.affinityPct} % tvoja pot`
+                          : ''
+                      }
+                    </div>
+                  </button>`;
+              })
+              .join('')}
+          </div>
+        </div>`
+          : ''
+      }
+
+      ${
         activeRouted
           ? `
         <div class="panel-section">
           <div class="panel-section-title">Aktivna navigirana pot</div>
           <div class="list-item-title">${activeRouted.name}</div>
           <div class="list-item-sub tabular">
-            ${formatSlNumber(activeRouted.totalDist / 1000, 1)} km · +${Math.round(activeRouted.totalGain)} m · ${formatClimbCount(activeRouted.climbs.length)}
+            ${formatSlNumber(activeRouted.totalDist / 1000, 2)} km · +${Math.round(activeRouted.totalGain)} m · ${formatClimbCount(activeRouted.climbs.length)}
           </div>
           <div class="btn-row" style="margin-top:4px">
             <button class="btn primary" id="route-go-btn" type="button">Prikaži na zemljevidu</button>
@@ -957,9 +1165,19 @@ class CyclingComputerApp {
       this.openPanel('download');
       void this.handleDownloadCorridor();
     });
+    drawer.querySelectorAll<HTMLButtonElement>('[data-select-alt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.selectAlt);
+        this.selectRouteAlternative(idx);
+      });
+    });
+
     drawer.querySelector('#route-clear-btn')?.addEventListener('click', () => {
       this.mode = 'local';
       this.gpxRoute = null;
+      this.routeAlternatives = [];
+      this.selectedAltIndex = 0;
+      this.hud.setAlternativeRoutes([]);
       this.summitLockRef.current = null;
       this.hud.showToast('Preklopljeno na prosto vožnjo');
       this.evaluateAndRender();
@@ -1018,7 +1236,10 @@ class CyclingComputerApp {
             ${formatSlNumber(this.gpxRoute.totalDist / 1000, 2)} km · +${Math.round(this.gpxRoute.totalGain)} m · ${this.gpxRoute.points.length} točk
           </div>
           <div class="btn-row" style="margin-top:4px">
-            <button class="btn" id="gpx-corridor-btn" type="button">Prenesi offline koridor</button>
+            <button class="btn green" id="gpx-learn-btn" type="button">★ Nauči se te poti</button>
+            <button class="btn" id="gpx-corridor-btn" type="button">Offline koridor</button>
+          </div>
+          <div class="btn-row">
             <button class="btn danger" id="gpx-clear-btn" type="button">Zapri GPX</button>
           </div>
           <div class="list-stack" style="margin-top:6px">${climbsHtml}</div>
@@ -1077,6 +1298,13 @@ class CyclingComputerApp {
       if (this.gpxRawXml) {
         this.loadGpxFromText(this.gpxRawXml, this.gpxFileName || 'GPX');
       }
+    });
+
+    drawer.querySelector('#gpx-learn-btn')?.addEventListener('click', async () => {
+      if (!this.gpxRoute) return;
+      const added = await this.rideHistory.recordRoutePoints(this.gpxRoute.points, 4);
+      this.hud.showToast(`Pot shranjena v tvoje priljubljene (${added} odsekov)!`);
+      this.renderDrawer();
     });
 
     drawer.querySelector('#gpx-corridor-btn')?.addEventListener('click', () => {
@@ -1192,6 +1420,10 @@ class CyclingComputerApp {
       this.settings.autoTileStreaming = !this.settings.autoTileStreaming;
       saveSettings(this.settings);
       this.tileManager.setAutoStreaming(this.settings.autoTileStreaming);
+
+    this.rideHistory = new RideHistoryManager();
+    this.rideHistory.setEnabled(this.settings.learnFavoriteRoutes);
+    void this.rideHistory.init();
       this.hud.showToast(
         this.settings.autoTileStreaming
           ? 'Auto-nalaganje vklopljeno'
@@ -1304,6 +1536,29 @@ class CyclingComputerApp {
       </div>
 
       <div class="panel-section">
+        <div class="panel-section-title">Pametna navigacija in učenje tvojih poti</div>
+        <div class="btn-row">
+          <button class="btn ${this.settings.autoReroute ? 'green' : ''}" id="auto-reroute-toggle" type="button">
+            Samodejni preračun: ${this.settings.autoReroute ? 'DA' : 'NE'}
+          </button>
+          <button class="btn ${this.settings.learnFavoriteRoutes ? 'green' : ''}" id="learn-routes-toggle" type="button">
+            Učenje poti: ${this.settings.learnFavoriteRoutes ? 'DA' : 'NE'}
+          </button>
+        </div>
+        ${(() => {
+          const hs = this.rideHistory.getStats();
+          return `
+            <div class="list-item">
+              <div class="list-item-info">
+                <div class="list-item-title tabular">Naučenih odsekov: ${hs.cellCount} (~${formatSlNumber(hs.approxKm, 1)} km)</div>
+                <div class="list-item-sub">100 % lokalno v telefonu · pomaga pri predlogih poti in odcepih v Prosti vožnji.</div>
+              </div>
+              <button class="btn danger" id="clear-learned-btn" type="button" ${hs.cellCount === 0 ? 'disabled' : ''}>Počisti</button>
+            </div>`;
+        })()}
+      </div>
+
+      <div class="panel-section">
         <div class="panel-section-title">Srčni utrip (BLE 0x180D)</div>
         <div class="btn-row">
           <button class="btn ${hrState.connected ? 'danger' : 'primary'}" id="hr-ble-btn" type="button">
@@ -1325,7 +1580,7 @@ class CyclingComputerApp {
             ${this.wakeLock.isActive() ? '☀ Zaslon ostane buden' : 'Aktiviraj Wake Lock'}
           </button>
         </div>
-        <div class="status-note">Vrhomer v2.2 · Mapterhorn ARSO LiDAR / TINITALY (~3,5 m) · 75 m glajenje · varčevanje z baterijo.</div>
+        <div class="status-note">Vrhomer v2.4 · Mapterhorn LiDAR (~3,5 m) · več poti + klik na zemljevidu · samodejni preračun + lokalno učenje poti.</div>
       </div>
     `;
 
@@ -1389,6 +1644,35 @@ class CyclingComputerApp {
         this.settings.mapBaseStyle
       );
       this.evaluateAndRender();
+      this.renderDrawer();
+    });
+
+    drawer.querySelector('#auto-reroute-toggle')?.addEventListener('click', () => {
+      this.settings.autoReroute = !this.settings.autoReroute;
+      saveSettings(this.settings);
+      this.hud.showToast(
+        this.settings.autoReroute
+          ? 'Samodejni preračun poti vklopljen'
+          : 'Samodejni preračun poti izklopljen'
+      );
+      this.renderDrawer();
+    });
+
+    drawer.querySelector('#learn-routes-toggle')?.addEventListener('click', () => {
+      this.settings.learnFavoriteRoutes = !this.settings.learnFavoriteRoutes;
+      saveSettings(this.settings);
+      this.rideHistory.setEnabled(this.settings.learnFavoriteRoutes);
+      this.hud.showToast(
+        this.settings.learnFavoriteRoutes
+          ? 'Učenje priljubljenih poti vklopljeno'
+          : 'Učenje priljubljenih poti izklopljeno'
+      );
+      this.renderDrawer();
+    });
+
+    drawer.querySelector('#clear-learned-btn')?.addEventListener('click', async () => {
+      await this.rideHistory.clear();
+      this.hud.showToast('Naučene poti počiščene');
       this.renderDrawer();
     });
 
