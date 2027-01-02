@@ -1,7 +1,8 @@
-export type DataMode = 'test' | 'gpx' | 'local';
-export type InputSource = 'sim' | 'gps';
-export type ActivePanel = 'ride' | 'route' | 'gpx' | 'download' | 'sim';
+export type DataMode = 'local' | 'gpx';
+export type ActivePanel = 'ride' | 'route' | 'gpx' | 'download' | 'settings';
 export type MapLayout = 'off' | 'top' | 'split' | 'full';
+export type MapBaseStyle = 'cyclosm' | 'opentopo' | 'osm-dark';
+export type RouteProfile = 'fastbike' | 'trekking' | 'mtb';
 
 export type NavTurnType =
   | 'straight'
@@ -16,8 +17,8 @@ export type NavTurnType =
 export interface NavInstruction {
   type: NavTurnType;
   distanceMeters: number;
-  title: string; // npr. "Desno v spust", "Ostro levo", "Naravnost na vrh"
-  subtitle?: string; // npr. "nato +227 m do vrha"
+  title: string;
+  subtitle?: string;
   isDescentExit?: boolean;
   isJunction?: boolean;
 }
@@ -54,8 +55,6 @@ export interface DirectedEdge {
   bearing: number; // 0..360 deg
   highway: string;
   name?: string;
-  isMainTestBranch?: boolean;
-  /** Če gre za stranski odcep (testni ali OSM), neobvezno ime. */
   branchLabel?: string;
 }
 
@@ -66,6 +65,15 @@ export interface SerializedGraph {
   centerLat: number;
   centerLon: number;
   radiusKm: number;
+  nodes: GraphNode[];
+  edges: DirectedEdge[];
+}
+
+export interface RoadTileData {
+  key: string; // "tx:ty"
+  tx: number;
+  ty: number;
+  createdAt: number;
   nodes: GraphNode[];
   edges: DirectedEdge[];
 }
@@ -91,7 +99,7 @@ export interface TrackPoint {
   rawEle: number;
   ele: number; // zglajena višina
   dist: number; // kumulativna razdalja v metrih
-  time?: number; // timestamp ms
+  time?: number;
   bearing: number; // 0..360 deg
 }
 
@@ -109,11 +117,11 @@ export interface DetectedClimb {
 }
 
 export interface RouteTurnStep {
-  distMeters: number; // kumulativna razdalja vzdolž poti
+  distMeters: number;
   lat: number;
   lon: number;
   type: NavTurnType;
-  title: string; // npr. "Zavij desno"
+  title: string;
   roadName?: string;
 }
 
@@ -124,7 +132,6 @@ export interface GpxRoute {
   totalGain: number;
   smoothWindowMeters: number;
   climbs: DetectedClimb[];
-  /** Neobvezni eksplicitni navigacijski koraki (iz A → B kolesarskega usmerjevalnika). */
   turnSteps?: RouteTurnStep[];
   sourceKind?: 'gpx' | 'routed' | 'offline-routed';
 }
@@ -137,7 +144,7 @@ export interface PlaceResult {
 }
 
 export interface ProfileSample {
-  distMeters: number; // 0..1500
+  distMeters: number;
   ele: number;
   gradePct: number;
 }
@@ -152,7 +159,7 @@ export interface JunctionMarker {
 export interface BranchOption {
   edgeId: string;
   toNodeId: string;
-  label: string; // npr. "Naravnost", "Desno", "Levo"
+  label: string;
   turnDirection: 'straight' | 'left' | 'right';
   turnAngleDeg: number;
   isSelected: boolean;
@@ -160,7 +167,7 @@ export interface BranchOption {
   previewGradePct: number;
   remainingDistMeters: number;
   remainingGainMeters: number;
-  summary: string; // slovenski opis
+  summary: string;
 }
 
 export interface UpcomingJunction {
@@ -168,12 +175,12 @@ export interface UpcomingJunction {
   distanceMeters: number;
   mainOption: BranchOption;
   altOptions: BranchOption[];
-  warningText: string; // npr. "Desno: izhod v spust po 180 m (-3,2 %)"
+  warningText: string;
 }
 
 export interface MatchInfo {
   edgeId: string;
-  t: number; // 0..1 vzdolž segmenta
+  t: number;
   lat: number;
   lon: number;
   ele: number;
@@ -192,14 +199,15 @@ export interface ClimbSnapshot {
   currentGradePct: number;
   remainingDistMeters: number;
   remainingGainMeters: number;
-  profile: ProfileSample[]; // naslednjih 1,5 km
+  profile: ProfileSample[];
   junctionMarkers: JunctionMarker[];
   upcomingJunction: UpcomingJunction | null;
   nextTurn: NavInstruction | null;
   routeOverlay: RouteOverlayPoint[];
   branchOverlays: BranchOverlay[];
   summitPoint?: GeoPoint | null;
-  activeClimbIndex: number; // 1-based ali 0 če ni na klancu
+  reachedBoundaryWhileClimbing?: boolean;
+  activeClimbIndex: number;
   totalClimbs: number;
   climbName: string;
   progressDistMeters: number;
@@ -213,7 +221,6 @@ export interface ClimbSnapshot {
 export interface HeartRateState {
   bpm: number;
   connected: boolean;
-  simulated: boolean;
   deviceName: string | null;
   zone: 1 | 2 | 3 | 4 | 5;
   zoneLabel: string;
@@ -227,24 +234,24 @@ export interface DownloadProgress {
   percent: number;
 }
 
-export interface SavedGraphMeta {
-  id: string;
-  name: string;
-  createdAt: number;
-  centerLat: number;
-  centerLon: number;
-  radiusKm: number;
-  nodeCount: number;
-  edgeCount: number;
+export interface TileCacheStats {
+  roadTileCount: number;
+  terrainTileCount: number;
+  approxMb: number;
+  activeTileKey: string | null;
+  loadingTileKey: string | null;
+  queuedCount: number;
 }
 
 export interface AppSettings {
   maxHr: number;
   gpxSmoothWindowMeters: number;
-  useSimulatedHr: boolean;
   autoWakeLock: boolean;
   mapLayout: MapLayout;
+  mapBaseStyle: MapBaseStyle;
   navEnabled: boolean;
   mapHeadingUp: boolean;
   mapTilesEnabled: boolean;
+  autoTileStreaming: boolean;
+  routeProfile: RouteProfile;
 }

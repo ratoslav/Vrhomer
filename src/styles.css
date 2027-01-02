@@ -1105,6 +1105,35 @@ body {
   font-size: 12px;
 }
 
+.recenter-btn {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 9;
+  appearance: none;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(8, 12, 18, 0.88);
+  backdrop-filter: blur(10px);
+  color: #7dd3fc;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 7px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+}
+
+.recenter-btn[hidden] {
+  display: none;
+}
+
+.app-shell.map-full .recenter-btn {
+  left: 12px;
+  top: 106px;
+  bottom: auto;
+}
+
 /* --- Postavitev 0: Brez zemljevida --- */
 .app-shell.map-off .map-section {
   display: none;

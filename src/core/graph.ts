@@ -2,6 +2,7 @@ import type {
   DirectedEdge,
   GraphNode,
   RoadGraph,
+  RoadTileData,
   SerializedGraph,
 } from '../types';
 import { bearingDeg, haversineMeters, headingDiffDeg } from './geo';
@@ -10,6 +11,55 @@ const DEFAULT_GRID_CELL_DEG = 0.0025; // ~250 m celica
 
 function cellKey(latIdx: number, lonIdx: number): string {
   return `${latIdx}:${lonIdx}`;
+}
+
+/**
+ * Združi več 5 x 5 km cestnih ploščic v enoten brezšiven RoadGraph
+ * (deljena OSM vozlišča na robovih ploščic se samodejno povežejo!).
+ */
+export function mergeRoadTiles(
+  tiles: RoadTileData[],
+  centerLat: number,
+  centerLon: number
+): RoadGraph | null {
+  if (tiles.length === 0) return null;
+
+  const nodeMap = new Map<string, GraphNode>();
+  const edgePairSeen = new Set<string>();
+  const edges: DirectedEdge[] = [];
+  let seq = 0;
+
+  for (const tile of tiles) {
+    for (const n of tile.nodes) {
+      if (!nodeMap.has(n.id)) {
+        nodeMap.set(n.id, n);
+      }
+    }
+  }
+
+  for (const tile of tiles) {
+    for (const e of tile.edges) {
+      const pairKey = `${e.from}->${e.to}`;
+      if (edgePairSeen.has(pairKey)) continue;
+      if (!nodeMap.has(e.from) || !nodeMap.has(e.to)) continue;
+      edgePairSeen.add(pairKey);
+      edges.push({
+        ...e,
+        id: `me_${++seq}`,
+      });
+    }
+  }
+
+  return hydrateGraph({
+    id: `merged-${tiles.length}`,
+    name: `Offline zemljevid (${tiles.length} ploščic)`,
+    createdAt: Date.now(),
+    centerLat,
+    centerLon,
+    radiusKm: Math.round(Math.sqrt(tiles.length) * 2.5),
+    nodes: Array.from(nodeMap.values()),
+    edges,
+  });
 }
 
 export function hydrateGraph(data: SerializedGraph): RoadGraph {

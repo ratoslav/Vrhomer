@@ -5,41 +5,32 @@ import type {
   ClimbSnapshot,
   DataMode,
   DownloadProgress,
+  GeoPoint,
   GpxRoute,
-  InputSource,
+  MapBaseStyle,
   MapLayout,
   PlaceResult,
   RoadGraph,
-  SavedGraphMeta,
+  RouteProfile,
+  TileCacheStats,
 } from './types';
-import { createTestClimb } from './data/testClimb';
 import {
   evaluateGpxPosition,
   evaluateGraphPosition,
   matchPositionToRoute,
+  type SummitLockState,
 } from './core/climbEngine';
 import { parseGpx } from './core/gpxParser';
-import {
-  fetchSurroundingRoadGraph,
-  type DownloadRadiusKm,
-} from './core/overpass';
-import { enrichNodesWithElevation } from './core/elevation';
 import { calculateCyclingRoute, searchPlaces } from './core/routing';
-import {
-  deleteGraphFromDb,
-  listSavedGraphs,
-  loadGraphFromDb,
-  saveGraphToDb,
-} from './core/storage';
-import { hydrateGraph } from './core/graph';
-import { RideSimulator, type SimSpeedMultiplier } from './core/simulator';
+import { RoadTileManager } from './core/tileManager';
 import { GpsTracker, type GpsFix } from './core/gpsTracker';
 import { HeartRateManager } from './core/heartRate';
 import { WakeLockManager } from './core/wakeLock';
 import { formatDistanceShort, formatSlNumber } from './core/geo';
 import { HudView } from './ui/hud';
 
-const SETTINGS_KEY = 'vrhomer-settings-v1';
+const SETTINGS_KEY = 'vrhomer-settings-v2';
+const LAST_POS_KEY = 'vrhomer-last-gps-v1';
 
 const MAP_LAYOUT_ORDER: MapLayout[] = ['off', 'top', 'split', 'full'];
 const MAP_LAYOUT_NAMES: Record<MapLayout, string> = {
@@ -59,20 +50,34 @@ function loadSettings(): AppSettings {
         gpxSmoothWindowMeters:
           typeof parsed.gpxSmoothWindowMeters === 'number'
             ? parsed.gpxSmoothWindowMeters
-            : 75,
-        useSimulatedHr:
-          typeof parsed.useSimulatedHr === 'boolean' ? parsed.useSimulatedHr : true,
+            : 65,
         autoWakeLock:
           typeof parsed.autoWakeLock === 'boolean' ? parsed.autoWakeLock : true,
         mapLayout:
           parsed.mapLayout && MAP_LAYOUT_ORDER.includes(parsed.mapLayout)
             ? parsed.mapLayout
-            : 'off',
+            : 'split',
+        mapBaseStyle:
+          parsed.mapBaseStyle === 'cyclosm' ||
+          parsed.mapBaseStyle === 'opentopo' ||
+          parsed.mapBaseStyle === 'osm-dark'
+            ? parsed.mapBaseStyle
+            : 'cyclosm',
         navEnabled: typeof parsed.navEnabled === 'boolean' ? parsed.navEnabled : true,
         mapHeadingUp:
           typeof parsed.mapHeadingUp === 'boolean' ? parsed.mapHeadingUp : true,
         mapTilesEnabled:
           typeof parsed.mapTilesEnabled === 'boolean' ? parsed.mapTilesEnabled : true,
+        autoTileStreaming:
+          typeof parsed.autoTileStreaming === 'boolean'
+            ? parsed.autoTileStreaming
+            : true,
+        routeProfile:
+          parsed.routeProfile === 'fastbike' ||
+          parsed.routeProfile === 'trekking' ||
+          parsed.routeProfile === 'mtb'
+            ? parsed.routeProfile
+            : 'trekking',
       };
     }
   } catch {
@@ -80,19 +85,44 @@ function loadSettings(): AppSettings {
   }
   return {
     maxHr: 190,
-    gpxSmoothWindowMeters: 75,
-    useSimulatedHr: true,
+    gpxSmoothWindowMeters: 65,
     autoWakeLock: true,
-    mapLayout: 'off',
+    mapLayout: 'split',
+    mapBaseStyle: 'cyclosm',
     navEnabled: true,
     mapHeadingUp: true,
     mapTilesEnabled: true,
+    autoTileStreaming: true,
+    routeProfile: 'trekking',
   };
 }
 
 function saveSettings(settings: AppSettings): void {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // tiho prezri
+  }
+}
+
+function loadLastKnownPos(): GeoPoint {
+  try {
+    const raw = localStorage.getItem(LAST_POS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<GeoPoint>;
+      if (typeof p.lat === 'number' && typeof p.lon === 'number') {
+        return { lat: p.lat, lon: p.lon };
+      }
+    }
+  } catch {
+    // privzeta lokacija (Nova Gorica)
+  }
+  return { lat: 45.956, lon: 13.6484 };
+}
+
+function saveLastKnownPos(pt: GeoPoint): void {
+  try {
+    localStorage.setItem(LAST_POS_KEY, JSON.stringify(pt));
   } catch {
     // tiho prezri
   }
@@ -108,32 +138,38 @@ function formatClimbCount(count: number): string {
 
 class CyclingComputerApp {
   private settings: AppSettings = loadSettings();
-  private mode: DataMode = 'test';
-  private inputSource: InputSource = 'sim';
+  private mode: DataMode = 'local';
   private activePanel: ActivePanel = 'ride';
 
-  private testInfo = createTestClimb();
   private gpxRoute: GpxRoute | null = null;
   private gpxRawXml: string | null = null;
   private gpxFileName = '';
-  private localGraph: RoadGraph | null = null;
-  private savedGraphs: SavedGraphMeta[] = [];
 
-  private simulator = new RideSimulator();
+  private localGraph: RoadGraph | null = null;
+  private tileStats: TileCacheStats = {
+    roadTileCount: 0,
+    terrainTileCount: 0,
+    approxMb: 0,
+    activeTileKey: null,
+    loadingTileKey: null,
+    queuedCount: 0,
+  };
+
+  private tileManager: RoadTileManager;
   private gps: GpsTracker;
   private hr: HeartRateManager;
   private wakeLock: WakeLockManager;
   private hud: HudView;
 
-  private lastSnapshot: ClimbSnapshot | null = null;
   private lastGpsFix: GpsFix | null = null;
+  private lastKnownPos: GeoPoint = loadLastKnownPos();
   private lastMatchedEdgeId: string | undefined;
-  private lastTickTime = performance.now();
-  private lastDrawerRefresh = 0;
+  private summitLockRef: { current: SummitLockState | null } = { current: null };
 
-  private downloadRadiusKm: DownloadRadiusKm = 50;
-  private downloadCenterLat = 46.0569; // Ljubljana (privzeto, če GPS ni na voljo)
-  private downloadCenterLon = 14.5058;
+  // Stanje ročnega prenosa Okolica (10 km / 20 km / koridor)
+  private downloadRadiusKm: 10 | 20 = 10;
+  private downloadCenterLat: number;
+  private downloadCenterLon: number;
   private downloadAbort: AbortController | null = null;
   private downloadProgress: DownloadProgress = {
     phase: 'idle',
@@ -145,14 +181,9 @@ class CyclingComputerApp {
   private gpsError: string | null = null;
 
   // Stanje zavihka Cilj / Pot (A → B navigacija)
-  private routeStartQuery = 'Polhov Gradec';
+  private routeStartQuery = 'Moja GPS lokacija';
   private routeEndQuery = '';
-  private routeStartPlace: PlaceResult | null = {
-    name: 'Polhov Gradec',
-    subtitle: 'Privzeto izhodišče',
-    lat: 46.0642,
-    lon: 14.3119,
-  };
+  private routeStartPlace: PlaceResult | null;
   private routeEndPlace: PlaceResult | null = null;
   private routeSearchTarget: 'start' | 'end' = 'end';
   private routeSearchResults: PlaceResult[] = [];
@@ -166,20 +197,57 @@ class CyclingComputerApp {
   };
 
   constructor(root: HTMLElement) {
-    this.simulator.setModeTest(this.testInfo.graph, this.testInfo.startNodeId);
-    // Začni rahlo pred prvim klancem, da je profil takoj bogat in čitljiv.
-    this.simulator.setProgressDistance(250);
+    this.downloadCenterLat = this.lastKnownPos.lat;
+    this.downloadCenterLon = this.lastKnownPos.lon;
+    this.routeStartPlace = {
+      name: 'Zadnja lokacija',
+      subtitle: `${this.lastKnownPos.lat.toFixed(4)}, ${this.lastKnownPos.lon.toFixed(4)}`,
+      lat: this.lastKnownPos.lat,
+      lon: this.lastKnownPos.lon,
+    };
+
+    this.tileManager = new RoadTileManager((graph, stats) => {
+      this.localGraph = graph;
+      this.tileStats = stats;
+      this.evaluateAndRender();
+      if (this.activePanel === 'download') {
+        this.renderDrawer();
+      }
+    });
+    this.tileManager.setAutoStreaming(this.settings.autoTileStreaming);
 
     this.hr = new HeartRateManager(() => {
-      // posodobitve gredo prek glavne zanke
+      if (this.hud) this.evaluateAndRender();
     });
-    this.hr.setMaxHr(this.settings.maxHr);
-    this.hr.setUseSimulated(this.settings.useSimulatedHr);
 
     this.gps = new GpsTracker(
       (fix) => {
         this.gpsError = null;
+        const firstFix = !this.lastGpsFix;
         this.lastGpsFix = fix;
+        this.lastKnownPos = { lat: fix.lat, lon: fix.lon };
+        saveLastKnownPos(this.lastKnownPos);
+        this.hud.setFallbackCenter(this.lastKnownPos);
+
+        if (firstFix) {
+          this.downloadCenterLat = fix.lat;
+          this.downloadCenterLon = fix.lon;
+          this.routeStartPlace = {
+            name: 'Moja GPS lokacija',
+            subtitle: `${fix.lat.toFixed(4)}, ${fix.lon.toFixed(4)}`,
+            lat: fix.lat,
+            lon: fix.lon,
+          };
+          this.routeStartQuery = 'Moja GPS lokacija';
+        }
+
+        const snap = this.evaluateAndRender();
+        void this.tileManager.updatePosition(
+          fix.lat,
+          fix.lon,
+          fix.headingDeg,
+          Boolean(snap?.reachedBoundaryWhileClimbing)
+        );
       },
       (msg) => {
         this.gpsError = msg;
@@ -193,21 +261,6 @@ class CyclingComputerApp {
 
     this.hud = new HudView(root, {
       onTabSelect: (panel) => this.openPanel(panel),
-      onBranchSelect: (nodeId, edgeId) => {
-        this.simulator.selectBranchTurn(nodeId, edgeId);
-        this.hud.showToast('Smer na odcepu nastavljena');
-        this.evaluateAndRender();
-      },
-      onQuickTogglePlay: () => {
-        const playing = this.simulator.togglePlay();
-        this.hud.showToast(playing ? 'Simulacija teče' : 'Simulacija v pavzi');
-        if (this.activePanel === 'sim') this.renderDrawer();
-      },
-      onQuickNextClimb: () => {
-        const label = this.simulator.jumpToNextClimb();
-        if (label) this.hud.showToast(`Skok: ${label}`);
-        this.evaluateAndRender();
-      },
       onCycleMapLayout: () => {
         const idx = MAP_LAYOUT_ORDER.indexOf(this.settings.mapLayout);
         const next = MAP_LAYOUT_ORDER[(idx + 1) % MAP_LAYOUT_ORDER.length];
@@ -216,22 +269,31 @@ class CyclingComputerApp {
       onToggleHeadingUp: () => {
         this.settings.mapHeadingUp = !this.settings.mapHeadingUp;
         saveSettings(this.settings);
-        this.hud.setMapOptions(this.settings.mapHeadingUp, this.settings.mapTilesEnabled);
+        this.hud.setMapOptions(
+          this.settings.mapHeadingUp,
+          this.settings.mapTilesEnabled,
+          this.settings.mapBaseStyle
+        );
         this.hud.showToast(
           this.settings.mapHeadingUp ? 'Zemljevid: smer vožnje' : 'Zemljevid: sever zgoraj'
         );
       },
     });
 
+    this.hud.setFallbackCenter(this.lastKnownPos);
     this.hud.setMapLayout(this.settings.mapLayout);
-    this.hud.setMapOptions(this.settings.mapHeadingUp, this.settings.mapTilesEnabled);
-
+    this.hud.setMapOptions(
+      this.settings.mapHeadingUp,
+      this.settings.mapTilesEnabled,
+      this.settings.mapBaseStyle
+    );
     this.hud.setWakeLockStatus(false, this.wakeLock.isSupported());
+    this.hr.setMaxHr(this.settings.maxHr);
+
     if (this.settings.autoWakeLock) {
       void this.wakeLock.enable();
     }
 
-    // Ob prvem dotiku poskusi aktivirati Wake Lock, če ga je brskalnik blokiral pred interakcijo.
     document.addEventListener(
       'pointerdown',
       () => {
@@ -242,10 +304,22 @@ class CyclingComputerApp {
       { once: true }
     );
 
-    void this.refreshSavedGraphs();
     this.registerServiceWorker();
+
+    // Zaženi živi GPS takoj ob odprtju aplikacije!
+    this.gps.start();
+
+    // Naloži shranjene ploščice okoli zadnje znane lokacije takoj za hiter prikaz.
+    void this.tileManager.init().then(() => {
+      void this.tileManager.updatePosition(
+        this.lastKnownPos.lat,
+        this.lastKnownPos.lon,
+        null,
+        false
+      );
+    });
+
     this.evaluateAndRender();
-    requestAnimationFrame((t) => this.loop(t));
   }
 
   private setMapLayout(layout: MapLayout): void {
@@ -254,7 +328,7 @@ class CyclingComputerApp {
     this.hud.setMapLayout(layout);
     this.hud.showToast(MAP_LAYOUT_NAMES[layout]);
     this.evaluateAndRender();
-    if (this.activePanel === 'sim') this.renderDrawer();
+    if (this.activePanel === 'settings') this.renderDrawer();
   }
 
   private registerServiceWorker(): void {
@@ -267,25 +341,13 @@ class CyclingComputerApp {
     }
   }
 
-  private async refreshSavedGraphs(): Promise<void> {
-    try {
-      this.savedGraphs = await listSavedGraphs();
-      if (this.activePanel === 'download') {
-        this.renderDrawer();
-      }
-    } catch {
-      // IndexedDB morda ni dostopen v zasebnem oknu
-    }
-  }
-
   private getActiveRouteLabel(): string {
-    if (this.mode === 'test') return 'Testni klanec';
     if (this.mode === 'gpx') {
       if (this.gpxRoute?.sourceKind === 'routed') return 'Navigacija';
       if (this.gpxRoute?.sourceKind === 'offline-routed') return 'Offline pot';
       return this.gpxRoute ? 'GPX ruta' : 'GPX';
     }
-    return this.localGraph ? `Offline ${this.localGraph.radiusKm} km` : 'Offline';
+    return this.tileStats.roadTileCount > 0 ? 'Prosta vožnja' : 'GPS';
   }
 
   private openPanel(panel: ActivePanel): void {
@@ -296,31 +358,6 @@ class CyclingComputerApp {
     }
   }
 
-  private setInputSource(source: InputSource): void {
-    this.inputSource = source;
-    if (source === 'gps') {
-      this.simulator.setPlaying(false);
-      this.gps.start();
-      this.hud.showToast('GPS sledenje vklopljeno');
-    } else {
-      this.gps.stop();
-      this.hud.showToast('Simulator vklopljen');
-    }
-    this.renderDrawer();
-  }
-
-  private activateTestMode(): void {
-    this.mode = 'test';
-    this.inputSource = 'sim';
-    this.gps.stop();
-    this.lastMatchedEdgeId = undefined;
-    this.simulator.setModeTest(this.testInfo.graph, this.testInfo.startNodeId);
-    this.simulator.setProgressDistance(250);
-    this.hud.showToast('Naložen vgrajen razvejan klanec');
-    this.evaluateAndRender();
-    if (this.activePanel !== 'ride') this.renderDrawer();
-  }
-
   private loadGpxFromText(xmlText: string, fileName: string): void {
     this.gpxError = null;
     try {
@@ -329,9 +366,7 @@ class CyclingComputerApp {
       this.gpxFileName = fileName;
       this.gpxRoute = route;
       this.mode = 'gpx';
-      this.inputSource = 'sim';
-      this.gps.stop();
-      this.simulator.setModeGpx(route);
+      this.summitLockRef.current = null;
       this.hud.showToast(`GPX naložen: ${formatClimbCount(route.climbs.length)}`);
       this.evaluateAndRender();
       this.renderDrawer();
@@ -343,142 +378,92 @@ class CyclingComputerApp {
     }
   }
 
-  private async handleDownloadArea(): Promise<void> {
+  private async handleDownloadRadius(): Promise<void> {
     if (this.downloadAbort) return;
     this.downloadAbort = new AbortController();
 
     this.downloadProgress = {
       phase: 'roads',
-      message: `Prenašam ceste v radiju ${this.downloadRadiusKm} km…`,
-      percent: 8,
+      message: `Pripravljam prenos ${this.downloadRadiusKm} km (vse ceste + gozdne poti + AWS višine)…`,
+      percent: 4,
     };
     this.renderDrawer();
 
     try {
-      const rawGraph = await fetchSurroundingRoadGraph({
-        centerLat: this.downloadCenterLat,
-        centerLon: this.downloadCenterLon,
-        radiusKm: this.downloadRadiusKm,
-        signal: this.downloadAbort.signal,
-      });
-
-      this.downloadProgress = {
-        phase: 'elevation',
-        message: `Dodajam višine 0 % (${rawGraph.nodes.length} vozlišč)…`,
-        percent: 20,
-      };
-      this.renderDrawer();
-
-      await enrichNodesWithElevation(
-        rawGraph.nodes,
-        (elePct, done, total) => {
-          const overall = 20 + Math.round(elePct * 0.7);
-          this.downloadProgress = {
-            phase: 'elevation',
-            message: `Dodajam višine ${elePct} % (${done}/${total})…`,
-            percent: overall,
-          };
-          this.renderDrawer();
+      const count = await this.tileManager.prefetchRadius(
+        this.downloadCenterLat,
+        this.downloadCenterLon,
+        this.downloadRadiusKm,
+        (message, percent) => {
+          this.downloadProgress = { phase: 'elevation', message, percent };
+          if (this.activePanel === 'download') this.renderDrawer();
         },
         this.downloadAbort.signal
       );
 
       this.downloadProgress = {
-        phase: 'saving',
-        message: 'Shranjujem graf lokalno v IndexedDB…',
-        percent: 94,
-      };
-      this.renderDrawer();
-
-      await saveGraphToDb(rawGraph);
-      await this.refreshSavedGraphs();
-
-      this.localGraph = hydrateGraph(rawGraph);
-      this.mode = 'local';
-      this.lastMatchedEdgeId = undefined;
-      this.simulator.setModeLocal(this.localGraph);
-
-      this.downloadProgress = {
         phase: 'done',
-        message: `Pripravljeno 100 % offline (${rawGraph.nodes.length} vozlišč, ${rawGraph.edges.length} povezav).`,
+        message: `Končano! Prenesenih ${count} novih ploščic · skupaj ${this.tileStats.roadTileCount} ploščic offline (~${formatSlNumber(this.tileStats.approxMb, 1)} MB).`,
         percent: 100,
       };
-      this.hud.showToast('Cestni graf shranjen za offline uporabo!');
+      this.hud.showToast('Okolica shranjena 100 % offline!');
       this.evaluateAndRender();
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Prenos okolice ni uspel.';
-      this.downloadProgress = {
-        phase: 'error',
-        message: msg,
-        percent: 0,
-      };
+      this.downloadProgress = { phase: 'error', message: msg, percent: 0 };
       this.hud.showToast(msg);
     } finally {
       this.downloadAbort = null;
-      this.renderDrawer();
+      if (this.activePanel === 'download') this.renderDrawer();
     }
   }
 
-  private async activateSavedGraph(id: string): Promise<void> {
+  private async handleDownloadCorridor(): Promise<void> {
+    if (!this.gpxRoute || this.downloadAbort) return;
+    this.downloadAbort = new AbortController();
+    this.downloadProgress = {
+      phase: 'roads',
+      message: 'Prenašam offline koridor vseh poti vzdolž aktivne rute…',
+      percent: 5,
+    };
+    this.renderDrawer();
+
     try {
-      const serialized = await loadGraphFromDb(id);
-      if (!serialized) {
-        this.hud.showToast('Shranjenega grafa ni bilo mogoče najti.');
-        return;
+      const pts = this.gpxRoute.points.map((p) => ({ lat: p.lat, lon: p.lon }));
+      const count = await this.tileManager.prefetchCorridor(
+        pts,
+        (message, percent) => {
+          this.downloadProgress = { phase: 'elevation', message, percent };
+          if (this.activePanel === 'download' || this.activePanel === 'route') {
+            this.renderDrawer();
+          }
+        },
+        this.downloadAbort.signal
+      );
+      this.downloadProgress = {
+        phase: 'done',
+        message: `Koridor shranjen (${count} novih ploščic) — celotna pot z vsemi odcepi deluje offline!`,
+        percent: 100,
+      };
+      this.hud.showToast('Offline koridor shranjen!');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Prenos koridorja ni uspel.';
+      this.downloadProgress = { phase: 'error', message: msg, percent: 0 };
+      this.hud.showToast(msg);
+    } finally {
+      this.downloadAbort = null;
+      if (this.activePanel === 'download' || this.activePanel === 'route') {
+        this.renderDrawer();
       }
-      this.localGraph = hydrateGraph(serialized);
-      this.mode = 'local';
-      this.lastMatchedEdgeId = undefined;
-      this.simulator.setModeLocal(this.localGraph);
-      this.hud.showToast(`Offline graf naložen (${serialized.radiusKm} km)`);
-      this.evaluateAndRender();
-      this.renderDrawer();
-    } catch {
-      this.hud.showToast('Napaka pri branju grafa iz IndexedDB.');
     }
   }
 
-  private evaluateAndRender(): void {
+  private evaluateAndRender(): ClimbSnapshot | null {
+    if (!this.hud) return null;
     let snap: ClimbSnapshot | null = null;
 
-    if (this.inputSource === 'sim') {
-      if (this.mode === 'test') {
-        const pose = this.simulator.getGraphPose();
-        if (pose) {
-          snap = evaluateGraphPosition(this.testInfo.graph, 'test', {
-            lat: pose.lat,
-            lon: pose.lon,
-            headingDeg: pose.headingDeg,
-            speedKmh: this.simulator.getSpeedKmh(),
-            preferredTurns: this.simulator.preferredTurns,
-            preferredEdgeId: pose.edgeId,
-            progressDistMeters: this.simulator.getProgressDistance(),
-            totalRouteDistMeters: this.simulator.getTotalDistance(),
-          });
-        }
-      } else if (this.mode === 'local' && this.localGraph) {
-        const pose = this.simulator.getGraphPose();
-        if (pose) {
-          snap = evaluateGraphPosition(this.localGraph, 'local', {
-            lat: pose.lat,
-            lon: pose.lon,
-            headingDeg: pose.headingDeg,
-            speedKmh: this.simulator.getSpeedKmh(),
-            preferredTurns: this.simulator.preferredTurns,
-            preferredEdgeId: pose.edgeId,
-            progressDistMeters: this.simulator.getProgressDistance(),
-            totalRouteDistMeters: this.simulator.getTotalDistance(),
-          });
-        }
-      } else if (this.mode === 'gpx' && this.gpxRoute) {
-        snap = evaluateGpxPosition(
-          this.gpxRoute,
-          this.simulator.getProgressDistance(),
-          this.simulator.getSpeedKmh()
-        );
-      }
-    } else if (this.inputSource === 'gps' && this.lastGpsFix) {
+    if (this.lastGpsFix) {
       if (this.mode === 'gpx' && this.gpxRoute) {
         const matched = matchPositionToRoute(
           this.gpxRoute,
@@ -491,85 +476,38 @@ class CyclingComputerApp {
           this.lastGpsFix.speedKmh
         );
         snap.lateralDistMeters = matched.lateralDistMeters;
-        snap.offRoute = matched.lateralDistMeters > 80;
-      } else {
-        const targetGraph =
-          this.mode === 'local' && this.localGraph
-            ? this.localGraph
-            : this.testInfo.graph;
-        const gMode: 'test' | 'local' =
-          this.mode === 'local' && this.localGraph ? 'local' : 'test';
-        snap = evaluateGraphPosition(targetGraph, gMode, {
+        snap.offRoute = matched.lateralDistMeters > 90;
+      } else if (this.localGraph) {
+        snap = evaluateGraphPosition(this.localGraph, {
           lat: this.lastGpsFix.lat,
           lon: this.lastGpsFix.lon,
           headingDeg: this.lastGpsFix.headingDeg,
           speedKmh: this.lastGpsFix.speedKmh,
-          preferredTurns: this.simulator.preferredTurns,
           preferredEdgeId: this.lastMatchedEdgeId,
+          summitLockRef: this.summitLockRef,
         });
         if (snap?.matchedEdgeId) {
           this.lastMatchedEdgeId = snap.matchedEdgeId;
         }
       }
+    } else if (this.mode === 'gpx' && this.gpxRoute) {
+      // Dokler GPS še išče signal, prikaži pregled začetka načrtovane / GPX poti na zemljevidu.
+      snap = evaluateGpxPosition(this.gpxRoute, 0, 0);
     }
 
-    this.lastSnapshot = snap;
-    const activeGraph =
-      this.mode === 'local' && this.localGraph
-        ? this.localGraph
-        : this.mode === 'test'
-          ? this.testInfo.graph
-          : null;
     this.hud.update(snap, this.hr.getState(), {
-      mode: this.mode,
-      inputSource: this.inputSource,
-      isPlaying: this.simulator.isPlaying(),
-      simMultiplier: this.simulator.getMultiplier(),
+      hasGpsFix: Boolean(this.lastGpsFix),
+      gpsAccuracyMeters: this.lastGpsFix?.accuracyMeters ?? 0,
       routeLabel: this.getActiveRouteLabel(),
       maxHr: this.settings.maxHr,
       mapLayout: this.settings.mapLayout,
       navEnabled: this.settings.navEnabled,
-      activeGraph,
+      activeGraph: this.localGraph,
       activeGpx: this.mode === 'gpx' ? this.gpxRoute : null,
+      tileStats: this.tileStats,
     });
-  }
 
-  private loop(now: number): void {
-    const dt = Math.min(0.15, (now - this.lastTickTime) / 1000);
-    this.lastTickTime = now;
-
-    if (this.inputSource === 'sim') {
-      this.simulator.step(dt, this.lastSnapshot?.currentGradePct ?? 0);
-      this.hr.updateSimulatedBpm(this.simulator.getSimulatedHrBpm());
-    } else {
-      // Če BLE ni povezan v GPS načinu, rahlo simuliraj HR glede na naklon, če je opcija vklopljena.
-      const g = this.lastSnapshot?.currentGradePct ?? 0;
-      const estHr = Math.min(188, Math.max(98, 122 + g * 5.2));
-      this.hr.updateSimulatedBpm(estHr);
-    }
-
-    this.evaluateAndRender();
-
-    // Med predvajanjem osveži drsnik v odprtem predalu simulatorja.
-    if (this.activePanel === 'sim' && this.simulator.isPlaying() && now - this.lastDrawerRefresh > 120) {
-      this.lastDrawerRefresh = now;
-      const slider = this.hud
-        .getDrawerElement()
-        .querySelector<HTMLInputElement>('#sim-scrub');
-      const label = this.hud
-        .getDrawerElement()
-        .querySelector<HTMLElement>('#sim-scrub-label');
-      const total = this.simulator.getTotalDistance();
-      const prog = this.simulator.getProgressDistance();
-      if (slider && total > 0) {
-        slider.value = String(Math.round((prog / total) * 1000));
-      }
-      if (label) {
-        label.textContent = `${formatSlNumber(prog / 1000, 2)} / ${formatSlNumber(total / 1000, 2)} km`;
-      }
-    }
-
-    requestAnimationFrame((t) => this.loop(t));
+    return snap;
   }
 
   private async runPlaceSearch(target: 'start' | 'end', query: string): Promise<void> {
@@ -588,12 +526,9 @@ class CyclingComputerApp {
     this.routeSearching = true;
     if (slot) slot.innerHTML = `<div class="status-note">Iščem lokacije…</div>`;
     try {
-      const bias =
-        this.lastGpsFix
-          ? { lat: this.lastGpsFix.lat, lon: this.lastGpsFix.lon }
-          : this.routeStartPlace
-            ? { lat: this.routeStartPlace.lat, lon: this.routeStartPlace.lon }
-            : { lat: 46.0569, lon: 14.5058 };
+      const bias = this.lastGpsFix
+        ? { lat: this.lastGpsFix.lat, lon: this.lastGpsFix.lon }
+        : this.lastKnownPos;
       const results = await searchPlaces(query, bias);
       this.routeSearchResults = results;
     } catch (err) {
@@ -666,8 +601,8 @@ class CyclingComputerApp {
 
     this.routeProgress = {
       phase: 'roads',
-      message: 'Iščem kolesarsko pot…',
-      percent: 10,
+      message: 'Iščem pot…',
+      percent: 12,
     };
     this.renderDrawer();
 
@@ -675,6 +610,7 @@ class CyclingComputerApp {
       const route = await calculateCyclingRoute({
         start: this.routeStartPlace,
         end: this.routeEndPlace,
+        profile: this.settings.routeProfile,
         smoothWindowMeters: this.settings.gpxSmoothWindowMeters,
         offlineGraph: this.localGraph,
         signal: this.routeCalcAbort.signal,
@@ -687,9 +623,8 @@ class CyclingComputerApp {
       this.gpxRoute = route;
       this.gpxRawXml = null;
       this.mode = 'gpx';
-      this.simulator.setModeGpx(route);
+      this.summitLockRef.current = null;
 
-      // Samodejno odpri večji zemljevid, če je bil prej izklopljen.
       if (this.settings.mapLayout === 'off') {
         this.settings.mapLayout = 'split';
         this.settings.navEnabled = true;
@@ -726,8 +661,8 @@ class CyclingComputerApp {
       this.renderGpxPanel(drawer);
     } else if (this.activePanel === 'download') {
       this.renderDownloadPanel(drawer);
-    } else if (this.activePanel === 'sim') {
-      this.renderSimPanel(drawer);
+    } else if (this.activePanel === 'settings') {
+      this.renderSettingsPanel(drawer);
     }
   }
 
@@ -752,7 +687,6 @@ class CyclingComputerApp {
                 <div class="list-item-title">${c.name} · ${formatDistanceShort(c.lengthMeters)}</div>
                 <div class="list-item-sub tabular">+${Math.round(c.gainMeters)} m · povp. ${formatSlNumber(c.avgGrade, 1)} % (max ${formatSlNumber(c.maxGrade, 1)} %)</div>
               </div>
-              <button class="btn" data-route-jump-climb="${c.index}" type="button">Skoči</button>
             </div>`
           )
           .join('')
@@ -765,7 +699,23 @@ class CyclingComputerApp {
       </div>
 
       <div class="panel-section">
-        <div class="panel-section-title">Začetek poti</div>
+        <div class="panel-section-title">Tip poti (ceste / makadam / gozd)</div>
+        <div class="seg-group cols-3">
+          ${(
+            [
+              ['fastbike', 'Cesta'],
+              ['trekking', 'Makadam'],
+              ['mtb', 'Gozd / MTB'],
+            ] as Array<[RouteProfile, string]>
+          )
+            .map(
+              ([id, label]) =>
+                `<button class="seg-btn ${this.settings.routeProfile === id ? 'active' : ''}" data-route-profile="${id}" type="button">${label}</button>`
+            )
+            .join('')}
+        </div>
+
+        <div class="panel-section-title" style="margin-top:4px">Začetek poti</div>
         <div class="route-input-row">
           <input class="text-input" id="route-start-input" type="text" placeholder="Vpiši kraj ali koordinate…" value="${this.routeStartQuery}" />
           <button class="route-mini-btn" id="route-start-search" type="button">Išči</button>
@@ -778,7 +728,7 @@ class CyclingComputerApp {
 
         <div class="panel-section-title" style="margin-top:4px">Cilj navigacije</div>
         <div class="route-input-row">
-          <input class="text-input" id="route-end-input" type="text" placeholder="npr. Katarina nad Ljubljano, Bled, Vršič…" value="${this.routeEndQuery}" />
+          <input class="text-input" id="route-end-input" type="text" placeholder="npr. Cerje, Katarina, Sabotin, Bled…" value="${this.routeEndQuery}" />
           <button class="route-mini-btn" id="route-end-search" type="button">Išči</button>
         </div>
         <div class="selected-place-tag ${this.routeEndPlace ? '' : 'missing'}">
@@ -790,7 +740,7 @@ class CyclingComputerApp {
         <div class="btn-row" style="margin-top:4px">
           <button class="btn green" id="route-calc-btn" type="button" ${
             busy || !this.routeStartPlace || !this.routeEndPlace ? 'disabled' : ''
-          }>Izračunaj kolesarsko pot</button>
+          }>Izračunaj pot</button>
           ${
             busy
               ? `<button class="btn danger" id="route-cancel-btn" type="button">Prekliči</button>`
@@ -813,7 +763,7 @@ class CyclingComputerApp {
                   : ''
             }">${this.routeProgress.message}</div>
           </div>`
-            : `<div class="status-note">Iskanje uporablja OpenStreetMap (brez API ključa). Višine doda Open-Meteo; brez interneta uporabi preneseni offline graf iz zavihka Okolica.</div>`
+            : `<div class="status-note">BRouter izračuna pravo cestno, makadamsko ali gozdno pot; brez interneta uporabi shranjene offline ploščice.</div>`
         }
       </div>
 
@@ -824,15 +774,14 @@ class CyclingComputerApp {
           <div class="panel-section-title">Aktivna navigirana pot</div>
           <div class="list-item-title">${activeRouted.name}</div>
           <div class="list-item-sub tabular">
-            ${formatSlNumber(activeRouted.totalDist / 1000, 1)} km · +${Math.round(activeRouted.totalGain)} m · ${
-              activeRouted.turnSteps?.length
-                ? `${activeRouted.turnSteps.length} zavojev`
-                : formatClimbCount(activeRouted.climbs.length)
-            }
+            ${formatSlNumber(activeRouted.totalDist / 1000, 1)} km · +${Math.round(activeRouted.totalGain)} m · ${formatClimbCount(activeRouted.climbs.length)}
           </div>
           <div class="btn-row" style="margin-top:4px">
             <button class="btn primary" id="route-go-btn" type="button">Prikaži na zemljevidu</button>
-            <button class="btn green" id="route-sim-start-btn" type="button">▶ Simuliraj pot</button>
+            <button class="btn" id="route-corridor-btn" type="button">Prenesi offline koridor</button>
+          </div>
+          <div class="btn-row">
+            <button class="btn danger" id="route-clear-btn" type="button">Končaj navigacijo (prosta vožnja)</button>
           </div>
           <div class="list-stack" style="margin-top:6px">${climbsHtml}</div>
         </div>`
@@ -841,6 +790,14 @@ class CyclingComputerApp {
     `;
 
     drawer.querySelector('#drawer-close')?.addEventListener('click', () => this.openPanel('ride'));
+
+    drawer.querySelectorAll<HTMLButtonElement>('[data-route-profile]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.settings.routeProfile = btn.dataset.routeProfile as RouteProfile;
+        saveSettings(this.settings);
+        this.renderDrawer();
+      });
+    });
 
     const startInput = drawer.querySelector<HTMLInputElement>('#route-start-input')!;
     const endInput = drawer.querySelector<HTMLInputElement>('#route-end-input')!;
@@ -913,31 +870,23 @@ class CyclingComputerApp {
     drawer.querySelector('#route-calc-btn')?.addEventListener('click', () => {
       void this.handleCalculateRoute();
     });
-
     drawer.querySelector('#route-cancel-btn')?.addEventListener('click', () => {
       this.routeCalcAbort?.abort();
     });
-
     drawer.querySelector('#route-go-btn')?.addEventListener('click', () => {
       this.openPanel('ride');
     });
-
-    drawer.querySelector('#route-sim-start-btn')?.addEventListener('click', () => {
-      this.inputSource = 'sim';
-      this.simulator.setPlaying(true);
-      this.openPanel('ride');
+    drawer.querySelector('#route-corridor-btn')?.addEventListener('click', () => {
+      this.openPanel('download');
+      void this.handleDownloadCorridor();
     });
-
-    drawer.querySelectorAll<HTMLButtonElement>('[data-route-jump-climb]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.routeJumpClimb);
-        this.mode = 'gpx';
-        this.inputSource = 'sim';
-        this.simulator.jumpToGpxClimb(idx);
-        this.hud.showToast(`Skok na Klanec ${idx}`);
-        this.evaluateAndRender();
-        this.openPanel('ride');
-      });
+    drawer.querySelector('#route-clear-btn')?.addEventListener('click', () => {
+      this.mode = 'local';
+      this.gpxRoute = null;
+      this.summitLockRef.current = null;
+      this.hud.showToast('Preklopljeno na prosto vožnjo');
+      this.evaluateAndRender();
+      this.renderDrawer();
     });
   }
 
@@ -953,12 +902,11 @@ class CyclingComputerApp {
                   <div class="list-item-title">${c.name} · ${formatDistanceShort(c.lengthMeters)}</div>
                   <div class="list-item-sub tabular">+${Math.round(c.gainMeters)} m · povp. ${formatSlNumber(c.avgGrade, 1)} % (max ${formatSlNumber(c.maxGrade, 1)} %)</div>
                 </div>
-                <button class="btn" data-jump-climb="${c.index}" type="button">Skoči</button>
               </div>`
             )
             .join('')
         : `<div class="status-note">Na tej ruti ni zaznanih klancev (pogoj: ≥ 30 m vzpona in povp. naklon &gt; 3 %).</div>`
-      : `<div class="status-note">Naložite .gpx datoteko za samodejno glajenje višine in zaznavo klancev.</div>`;
+      : `<div class="status-note">Naložite .gpx datoteko za samodejno glajenje višine, zaznavo klancev in GPS vodenje.</div>`;
 
     drawer.innerHTML = `
       <div class="drawer-header">
@@ -991,6 +939,10 @@ class CyclingComputerApp {
           <div class="list-item-title">${this.gpxRoute.name}</div>
           <div class="list-item-sub tabular">
             ${formatSlNumber(this.gpxRoute.totalDist / 1000, 2)} km · +${Math.round(this.gpxRoute.totalGain)} m · ${this.gpxRoute.points.length} točk
+          </div>
+          <div class="btn-row" style="margin-top:4px">
+            <button class="btn" id="gpx-corridor-btn" type="button">Prenesi offline koridor</button>
+            <button class="btn danger" id="gpx-clear-btn" type="button">Zapri GPX</button>
           </div>
           <div class="list-stack" style="margin-top:6px">${climbsHtml}</div>
         </div>`
@@ -1050,16 +1002,19 @@ class CyclingComputerApp {
       }
     });
 
-    drawer.querySelectorAll<HTMLButtonElement>('[data-jump-climb]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.jumpClimb);
-        this.mode = 'gpx';
-        this.inputSource = 'sim';
-        this.simulator.jumpToGpxClimb(idx);
-        this.hud.showToast(`Skok na Klanec ${idx}`);
-        this.evaluateAndRender();
-        this.openPanel('ride');
-      });
+    drawer.querySelector('#gpx-corridor-btn')?.addEventListener('click', () => {
+      this.openPanel('download');
+      void this.handleDownloadCorridor();
+    });
+
+    drawer.querySelector('#gpx-clear-btn')?.addEventListener('click', () => {
+      this.mode = 'local';
+      this.gpxRoute = null;
+      this.gpxRawXml = null;
+      this.summitLockRef.current = null;
+      this.hud.showToast('GPX zaprt — prosta vožnja');
+      this.evaluateAndRender();
+      this.renderDrawer();
     });
   }
 
@@ -1069,56 +1024,51 @@ class CyclingComputerApp {
       this.downloadProgress.phase === 'elevation' ||
       this.downloadProgress.phase === 'saving';
 
-    const savedHtml =
-      this.savedGraphs.length > 0
-        ? this.savedGraphs
-            .map(
-              (g) => `
-              <div class="list-item">
-                <div class="list-item-info">
-                  <div class="list-item-title">${g.name}</div>
-                  <div class="list-item-sub tabular">${g.nodeCount} vozlišč · ${g.edgeCount} odsekov · offline</div>
-                </div>
-                <button class="btn" data-load-graph="${g.id}" type="button">Uporabi</button>
-                <button class="btn danger" data-del-graph="${g.id}" type="button" title="Izbriši">✕</button>
-              </div>`
-            )
-            .join('')
-        : `<div class="status-note">Še ni shranjenih offline grafov.</div>`;
+    const s = this.tileStats;
 
     drawer.innerHTML = `
       <div class="drawer-header">
-        <h2 class="drawer-title">Prenesi ceste v okolici</h2>
+        <h2 class="drawer-title">Okolica in offline ploščice</h2>
         <button class="icon-btn" id="drawer-close" type="button" aria-label="Zapri">×</button>
       </div>
 
       <div class="panel-section">
-        <div class="panel-section-title">Izberi radij prenosa</div>
-        <div class="seg-group cols-3">
-          ${([50, 100, 200] as const)
+        <div class="panel-section-title">Samodejno sprotno nalaganje med vožnjo</div>
+        <div class="btn-row">
+          <button class="btn ${this.settings.autoTileStreaming ? 'green' : ''}" id="auto-stream-toggle" type="button">
+            Auto-nalaganje (5×5 km): ${this.settings.autoTileStreaming ? 'VKLOPLJENO' : 'IZKLOPLJENO'}
+          </button>
+        </div>
+        <div class="status-note">
+          Med vožnjo v ozadju sproti prenaša 5×5 km ploščice z <strong>VSEMI cestami, makadami in gozdnimi potmi</strong> ter AWS Terrarium višinami (~14 m) vsaj <strong>10–12 km pred tabo</strong> (tudi na 100+ km turah).
+        </div>
+      </div>
+
+      <div class="panel-section">
+        <div class="panel-section-title">Ročni predprenos (za območja brez signala)</div>
+        <div class="seg-group cols-2">
+          ${([10, 20] as const)
             .map(
               (r) =>
-                `<button class="seg-btn ${this.downloadRadiusKm === r ? 'active' : ''}" data-radius="${r}" type="button">${r} km</button>`
+                `<button class="seg-btn ${this.downloadRadiusKm === r ? 'active' : ''}" data-radius="${r}" type="button">${r} km (vse + gozdne)</button>`
             )
             .join('')}
         </div>
-        <div class="status-note">${
-          this.downloadRadiusKm === 50
-            ? '50 km: glavne, regionalne in lokalne (tertiary) ceste.'
-            : this.downloadRadiusKm === 100
-              ? '100 km: glavne in regionalne ceste.'
-              : '200 km: glavne cestne povezave.'
-        }</div>
 
-        <div class="panel-section-title" style="margin-top:4px">Središčna točka (lat, lon)</div>
         <div class="coord-grid">
           <input class="text-input" id="dl-lat" type="number" step="0.0001" value="${this.downloadCenterLat.toFixed(4)}" aria-label="Zemljepisna širina" />
           <input class="text-input" id="dl-lon" type="number" step="0.0001" value="${this.downloadCenterLon.toFixed(4)}" aria-label="Zemljepisna dolžina" />
         </div>
         <div class="btn-row">
-          <button class="btn" id="dl-use-gps" type="button">Uporabi GPS lokacijo</button>
-          <button class="btn primary" id="dl-start-btn" type="button" ${busy ? 'disabled' : ''}>Prenesi ceste v okolici</button>
+          <button class="btn" id="dl-use-gps" type="button">Uporabi GPS</button>
+          <button class="btn primary" id="dl-start-btn" type="button" ${busy ? 'disabled' : ''}>Prenesi ${this.downloadRadiusKm} km</button>
         </div>
+
+        ${
+          this.gpxRoute
+            ? `<button class="btn green" id="dl-corridor-btn" type="button" ${busy ? 'disabled' : ''}>Prenesi offline koridor ob aktivni poti</button>`
+            : ''
+        }
 
         ${
           busy
@@ -1141,21 +1091,41 @@ class CyclingComputerApp {
                   : ''
             }">${this.downloadProgress.message}</div>
           </div>`
-            : `<div class="status-note">Overpass API prenese ceste in križišča, Open-Meteo v paketih doda višine, rezultat pa se shrani v IndexedDB (100 % offline).</div>`
+            : ''
         }
       </div>
 
       <div class="panel-section">
-        <div class="panel-section-title">Shranjeni offline grafi (IndexedDB)</div>
-        <div class="list-stack">${savedHtml}</div>
+        <div class="panel-section-title">Shranjeno v telefonu (IndexedDB)</div>
+        <div class="list-item">
+          <div class="list-item-info">
+            <div class="list-item-title tabular">${s.roadTileCount} cestnih ploščic · ${s.terrainTileCount} višinskih (z13)</div>
+            <div class="list-item-sub tabular">Približno ${formatSlNumber(s.approxMb, 1)} MB offline ${
+              s.loadingTileKey ? '· prenašam v ozadju…' : ''
+            }</div>
+          </div>
+          <button class="btn danger" id="dl-clear-cache" type="button" ${s.roadTileCount === 0 && s.terrainTileCount === 0 ? 'disabled' : ''}>Počisti</button>
+        </div>
       </div>
     `;
 
     drawer.querySelector('#drawer-close')?.addEventListener('click', () => this.openPanel('ride'));
 
+    drawer.querySelector('#auto-stream-toggle')?.addEventListener('click', () => {
+      this.settings.autoTileStreaming = !this.settings.autoTileStreaming;
+      saveSettings(this.settings);
+      this.tileManager.setAutoStreaming(this.settings.autoTileStreaming);
+      this.hud.showToast(
+        this.settings.autoTileStreaming
+          ? 'Auto-nalaganje vklopljeno'
+          : 'Auto-nalaganje izklopljeno'
+      );
+      this.renderDrawer();
+    });
+
     drawer.querySelectorAll<HTMLButtonElement>('[data-radius]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.downloadRadiusKm = Number(btn.dataset.radius) as DownloadRadiusKm;
+        this.downloadRadiusKm = Number(btn.dataset.radius) as 10 | 20;
         this.renderDrawer();
       });
     });
@@ -1176,7 +1146,7 @@ class CyclingComputerApp {
         const pos = await this.gps.getCurrentPositionOnce();
         this.downloadCenterLat = pos.lat;
         this.downloadCenterLon = pos.lon;
-        this.hud.showToast('Središče nastavljeno na GPS lokacijo');
+        this.hud.showToast('Središče nastavljeno na GPS');
         this.renderDrawer();
       } catch (err) {
         this.hud.showToast(
@@ -1186,104 +1156,36 @@ class CyclingComputerApp {
     });
 
     drawer.querySelector('#dl-start-btn')?.addEventListener('click', () => {
-      void this.handleDownloadArea();
+      void this.handleDownloadRadius();
     });
-
+    drawer.querySelector('#dl-corridor-btn')?.addEventListener('click', () => {
+      void this.handleDownloadCorridor();
+    });
     drawer.querySelector('#dl-cancel-btn')?.addEventListener('click', () => {
       this.downloadAbort?.abort();
     });
-
-    drawer.querySelectorAll<HTMLButtonElement>('[data-load-graph]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.loadGraph;
-        if (id) void this.activateSavedGraph(id);
-      });
-    });
-
-    drawer.querySelectorAll<HTMLButtonElement>('[data-del-graph]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.delGraph;
-        if (!id) return;
-        await deleteGraphFromDb(id);
-        await this.refreshSavedGraphs();
-        this.hud.showToast('Offline graf izbrisan');
-      });
+    drawer.querySelector('#dl-clear-cache')?.addEventListener('click', async () => {
+      await this.tileManager.clearCache();
+      this.summitLockRef.current = null;
+      this.hud.showToast('Offline predpomnilnik počiščen');
+      this.evaluateAndRender();
+      this.renderDrawer();
     });
   }
 
-  private renderSimPanel(drawer: HTMLElement): void {
-    const total = this.simulator.getTotalDistance();
-    const prog = this.simulator.getProgressDistance();
-    const ratio = total > 0 ? Math.round((prog / total) * 1000) : 0;
+  private renderSettingsPanel(drawer: HTMLElement): void {
     const hrState = this.hr.getState();
-    const j = this.lastSnapshot?.upcomingJunction;
 
     drawer.innerHTML = `
       <div class="drawer-header">
-        <h2 class="drawer-title">Simulator in nastavitve</h2>
+        <h2 class="drawer-title">Nastavitve</h2>
         <button class="icon-btn" id="drawer-close" type="button" aria-label="Zapri">×</button>
       </div>
 
-      <div class="panel-section">
-        <div class="panel-section-title">Vir položaja in podatkov</div>
-        <div class="seg-group cols-2">
-          <button class="seg-btn ${this.inputSource === 'sim' ? 'active' : ''}" id="src-sim" type="button">Simulator</button>
-          <button class="seg-btn ${this.inputSource === 'gps' ? 'active' : ''}" id="src-gps" type="button">V živo (GPS)</button>
-        </div>
-        ${this.gpsError ? `<div class="status-note error">${this.gpsError}</div>` : ''}
-        <div class="seg-group cols-3">
-          <button class="seg-btn ${this.mode === 'test' ? 'active' : ''}" id="mode-test" type="button">Testni klanec</button>
-          <button class="seg-btn ${this.mode === 'gpx' ? 'active' : ''}" id="mode-gpx" type="button" ${this.gpxRoute ? '' : 'disabled'}>GPX</button>
-          <button class="seg-btn ${this.mode === 'local' ? 'active' : ''}" id="mode-local" type="button" ${this.localGraph ? '' : 'disabled'}>Offline</button>
-        </div>
-      </div>
+      ${this.gpsError ? `<div class="status-note error">${this.gpsError}</div>` : ''}
 
       <div class="panel-section">
-        <div class="panel-section-title">Kontrole simulatorja</div>
-        <div class="btn-row">
-          <button class="btn ${this.simulator.isPlaying() ? 'yellow' : 'green'}" id="sim-play-btn" type="button">
-            ${this.simulator.isPlaying() ? '⏸ Pavza' : '▶ Predvajaj'}
-          </button>
-          <button class="btn" id="sim-next-climb" type="button">Skoči na naslednji klanec</button>
-        </div>
-
-        <div class="seg-group">
-          ${([1, 2, 5, 10] as SimSpeedMultiplier[])
-            .map(
-              (m) =>
-                `<button class="seg-btn ${this.simulator.getMultiplier() === m ? 'active' : ''}" data-mult="${m}" type="button">${m}×</button>`
-            )
-            .join('')}
-        </div>
-
-        <div class="field-row">
-          <span>Pozicija na ruti</span>
-          <strong class="tabular" id="sim-scrub-label">${formatSlNumber(prog / 1000, 2)} / ${formatSlNumber(total / 1000, 2)} km</strong>
-        </div>
-        <input class="range-input" id="sim-scrub" type="range" min="0" max="1000" value="${ratio}" />
-
-        ${
-          j && (this.mode === 'test' || this.mode === 'local')
-            ? `
-          <div class="panel-section-title" style="margin-top:4px">Prihajajoči odcep (${formatDistanceShort(j.distanceMeters)})</div>
-          <div class="btn-row">
-            <button class="btn ${j.mainOption.isSelected ? 'green' : ''}" data-panel-branch-node="${j.nodeId}" data-panel-branch-edge="${j.mainOption.edgeId}" type="button">
-              ${j.mainOption.turnDirection === 'left' ? '↰' : j.mainOption.turnDirection === 'right' ? '↱' : '↑'} ${j.mainOption.label}
-            </button>
-            ${
-              j.altOptions[0]
-                ? `<button class="btn ${j.altOptions[0].isDescent ? 'danger' : ''}" data-panel-branch-node="${j.nodeId}" data-panel-branch-edge="${j.altOptions[0].edgeId}" type="button">
-                    ${j.altOptions[0].turnDirection === 'left' ? '↰' : j.altOptions[0].turnDirection === 'right' ? '↱' : '↑'} ${j.altOptions[0].isDescent ? 'Zavij dol' : j.altOptions[0].label}
-                  </button>`
-                : ''
-            }
-          </div>`
-            : ''
-        }
-      </div>
-
-      <div class="panel-section">
-        <div class="panel-section-title">Zemljevid in navigacija</div>
+        <div class="panel-section-title">Postavitev zemljevida</div>
         <div class="seg-group">
           ${MAP_LAYOUT_ORDER.map(
             (l) =>
@@ -1292,6 +1194,23 @@ class CyclingComputerApp {
               }</button>`
           ).join('')}
         </div>
+
+        <div class="panel-section-title" style="margin-top:4px">Podlaga zemljevida</div>
+        <div class="seg-group cols-3">
+          ${(
+            [
+              ['cyclosm', 'CyclOSM'],
+              ['opentopo', 'OpenTopo'],
+              ['osm-dark', 'Temni OSM'],
+            ] as Array<[MapBaseStyle, string]>
+          )
+            .map(
+              ([id, label]) =>
+                `<button class="seg-btn ${this.settings.mapBaseStyle === id ? 'active' : ''}" data-map-style="${id}" type="button">${label}</button>`
+            )
+            .join('')}
+        </div>
+
         <div class="btn-row">
           <button class="btn ${this.settings.navEnabled ? 'green' : ''}" id="nav-toggle-btn" type="button">
             Navigacija: ${this.settings.navEnabled ? 'DA' : 'NE'}
@@ -1313,9 +1232,6 @@ class CyclingComputerApp {
           <button class="btn ${hrState.connected ? 'danger' : 'primary'}" id="hr-ble-btn" type="button">
             ${hrState.connected ? `Odklopi (${hrState.deviceName ?? 'BLE'})` : 'Poveži BLE prsni pas'}
           </button>
-          <button class="btn ${this.settings.useSimulatedHr ? 'green' : ''}" id="hr-sim-toggle" type="button">
-            Sim. HR: ${this.settings.useSimulatedHr ? 'DA' : 'NE'}
-          </button>
         </div>
         ${hrState.error ? `<div class="status-note error">${hrState.error}</div>` : ''}
         <div class="field-row">
@@ -1332,79 +1248,37 @@ class CyclingComputerApp {
             ${this.wakeLock.isActive() ? '☀ Zaslon ostane buden' : 'Aktiviraj Wake Lock'}
           </button>
         </div>
-        <div class="status-note">Vrhomer v1.4 · Aplikacija ne uporablja surove GPS višine (coords.altitude) za izračun naklona.</div>
+        <div class="status-note">Vrhomer v2.0 · AWS Terrarium DEM (~14 m) · 5×5 km ploščice · brez surove GPS višine (coords.altitude).</div>
       </div>
     `;
 
     drawer.querySelector('#drawer-close')?.addEventListener('click', () => this.openPanel('ride'));
-    drawer.querySelector('#src-sim')?.addEventListener('click', () => this.setInputSource('sim'));
-    drawer.querySelector('#src-gps')?.addEventListener('click', () => this.setInputSource('gps'));
-    drawer.querySelector('#mode-test')?.addEventListener('click', () => this.activateTestMode());
-    drawer.querySelector('#mode-gpx')?.addEventListener('click', () => {
-      if (this.gpxRoute) {
-        this.mode = 'gpx';
-        this.simulator.setModeGpx(this.gpxRoute);
-        this.evaluateAndRender();
-        this.renderDrawer();
-      }
-    });
-    drawer.querySelector('#mode-local')?.addEventListener('click', () => {
-      if (this.localGraph) {
-        this.mode = 'local';
-        this.simulator.setModeLocal(this.localGraph);
-        this.evaluateAndRender();
-        this.renderDrawer();
-      }
-    });
-
-    drawer.querySelector('#sim-play-btn')?.addEventListener('click', () => {
-      this.inputSource = 'sim';
-      this.simulator.togglePlay();
-      this.renderDrawer();
-    });
-    drawer.querySelector('#sim-next-climb')?.addEventListener('click', () => {
-      const label = this.simulator.jumpToNextClimb();
-      if (label) this.hud.showToast(`Skok: ${label}`);
-      this.evaluateAndRender();
-      this.renderDrawer();
-    });
-
-    drawer.querySelectorAll<HTMLButtonElement>('[data-mult]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const m = Number(btn.dataset.mult) as SimSpeedMultiplier;
-        this.simulator.setMultiplier(m);
-        this.renderDrawer();
-      });
-    });
-
-    const scrub = drawer.querySelector<HTMLInputElement>('#sim-scrub');
-    scrub?.addEventListener('input', () => {
-      this.inputSource = 'sim';
-      this.simulator.setProgressRatio(Number(scrub.value) / 1000);
-      this.evaluateAndRender();
-      const label = drawer.querySelector<HTMLElement>('#sim-scrub-label');
-      if (label) {
-        label.textContent = `${formatSlNumber(this.simulator.getProgressDistance() / 1000, 2)} / ${formatSlNumber(this.simulator.getTotalDistance() / 1000, 2)} km`;
-      }
-    });
-
-    drawer.querySelectorAll<HTMLButtonElement>('[data-panel-branch-edge]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nodeId = btn.dataset.panelBranchNode;
-        const edgeId = btn.dataset.panelBranchEdge;
-        if (nodeId && edgeId) {
-          this.simulator.selectBranchTurn(nodeId, edgeId);
-          this.hud.showToast('Smer na odcepu nastavljena');
-          this.evaluateAndRender();
-          this.renderDrawer();
-        }
-      });
-    });
 
     drawer.querySelectorAll<HTMLButtonElement>('[data-map-layout]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const layout = btn.dataset.mapLayout as MapLayout;
         if (layout) this.setMapLayout(layout);
+      });
+    });
+
+    drawer.querySelectorAll<HTMLButtonElement>('[data-map-style]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const style = btn.dataset.mapStyle as MapBaseStyle;
+        this.settings.mapBaseStyle = style;
+        saveSettings(this.settings);
+        this.hud.setMapOptions(
+          this.settings.mapHeadingUp,
+          this.settings.mapTilesEnabled,
+          this.settings.mapBaseStyle
+        );
+        this.hud.showToast(
+          style === 'cyclosm'
+            ? 'Podlaga: CyclOSM (kolesarska)'
+            : style === 'opentopo'
+              ? 'Podlaga: OpenTopoMap (gozd + izohipse)'
+              : 'Podlaga: Temni OSM'
+        );
+        this.renderDrawer();
       });
     });
 
@@ -1421,14 +1295,22 @@ class CyclingComputerApp {
     drawer.querySelector('#map-heading-toggle')?.addEventListener('click', () => {
       this.settings.mapHeadingUp = !this.settings.mapHeadingUp;
       saveSettings(this.settings);
-      this.hud.setMapOptions(this.settings.mapHeadingUp, this.settings.mapTilesEnabled);
+      this.hud.setMapOptions(
+        this.settings.mapHeadingUp,
+        this.settings.mapTilesEnabled,
+        this.settings.mapBaseStyle
+      );
       this.renderDrawer();
     });
 
     drawer.querySelector('#map-tiles-toggle')?.addEventListener('click', () => {
       this.settings.mapTilesEnabled = !this.settings.mapTilesEnabled;
       saveSettings(this.settings);
-      this.hud.setMapOptions(this.settings.mapHeadingUp, this.settings.mapTilesEnabled);
+      this.hud.setMapOptions(
+        this.settings.mapHeadingUp,
+        this.settings.mapTilesEnabled,
+        this.settings.mapBaseStyle
+      );
       this.evaluateAndRender();
       this.renderDrawer();
     });
@@ -1439,13 +1321,6 @@ class CyclingComputerApp {
       } else {
         await this.hr.connect();
       }
-      this.renderDrawer();
-    });
-
-    drawer.querySelector('#hr-sim-toggle')?.addEventListener('click', () => {
-      this.settings.useSimulatedHr = !this.settings.useSimulatedHr;
-      this.hr.setUseSimulated(this.settings.useSimulatedHr);
-      saveSettings(this.settings);
       this.renderDrawer();
     });
 

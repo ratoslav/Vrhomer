@@ -4,6 +4,7 @@ import type {
   NavTurnType,
   PlaceResult,
   RoadGraph,
+  RouteProfile,
   RouteTurnStep,
   TrackPoint,
 } from '../types';
@@ -328,8 +329,8 @@ async function buildRouteWithElevation(
   }
 
   const distances = resampled.map((p) => p.dist);
-  // Pri izračunanih kolesarskih poteh iz DEM uporabi močnejše okno (vsaj 120 m), da odpravi satelitske stopnice.
-  const clampedWindow = Math.max(120, Math.min(180, smoothWindowMeters));
+  // Realno okno glajenja (60–85 m) ohrani prave strmine klancev (npr. Miren -> Cerje).
+  const clampedWindow = Math.max(55, Math.min(90, smoothWindowMeters));
   const smoothedEles = smoothElevationsByDistance(distances, rawEles, clampedWindow);
 
   const points: TrackPoint[] = [];
@@ -399,21 +400,24 @@ interface BRouterResponse {
 export async function calculateCyclingRoute(params: {
   start: PlaceResult;
   end: PlaceResult;
+  profile: RouteProfile;
   smoothWindowMeters: number;
   offlineGraph?: RoadGraph | null;
   onProgress: (message: string, percent: number) => void;
   signal?: AbortSignal;
 }): Promise<GpxRoute> {
-  const { start, end, smoothWindowMeters, onProgress, signal } = params;
-  onProgress('Iščem kolesarsko pot (BRouter)…', 18);
+  const { start, end, profile, smoothWindowMeters, onProgress, signal } = params;
+  const profileLabel =
+    profile === 'mtb' ? 'Gozd / MTB' : profile === 'trekking' ? 'Makadam' : 'Cesta';
+  onProgress(`Iščem pot (${profileLabel})…`, 18);
 
   let lastError: unknown = null;
   const routeName = `${start.name} → ${end.name}`;
 
   if (navigator.onLine) {
-    // 1) BRouter fastbike (prava kolesarska cestna pot + vgrajene višine v 1 zahtevi)
+    // 1) BRouter (fastbike / trekking / mtb) — prava kolesarska/gozdna pot + gladke višine!
     try {
-      const bUrl = `${BROUTER_URL}?lonlats=${start.lon.toFixed(6)},${start.lat.toFixed(6)}|${end.lon.toFixed(6)},${end.lat.toFixed(6)}&profile=fastbike&alternativeidx=0&format=geojson`;
+      const bUrl = `${BROUTER_URL}?lonlats=${start.lon.toFixed(6)},${start.lat.toFixed(6)}|${end.lon.toFixed(6)},${end.lat.toFixed(6)}&profile=${profile}&alternativeidx=0&format=geojson`;
       const bRes = await fetch(bUrl, { signal });
       if (bRes.ok) {
         const bJson = (await bRes.json()) as BRouterResponse;

@@ -35,7 +35,7 @@ interface NavigatorWithBluetooth extends Navigator {
 
 /**
  * Web Bluetooth odjemalec za standardni prsni pas (`heart_rate` servis 0x180D).
- * Če pas ni povezan, podpira simuliran srčni utrip za testiranje barvnih con HR.
+ * Brez simuliranega utripa — prikazuje samo dejanski izmerjeni srčni utrip.
  */
 export class HeartRateManager {
   private device: BluetoothDeviceLike | null = null;
@@ -44,7 +44,6 @@ export class HeartRateManager {
   private deviceName: string | null = null;
   private error: string | null = null;
   private maxHr = 190;
-  private useSimulated = true;
   private onChange: (state: HeartRateState) => void;
 
   constructor(onChange: (state: HeartRateState) => void) {
@@ -60,28 +59,15 @@ export class HeartRateManager {
     this.emit();
   }
 
-  setUseSimulated(val: boolean): void {
-    this.useSimulated = val;
-    this.emit();
-  }
-
-  updateSimulatedBpm(simBpm: number): void {
-    if (this.connected || !this.useSimulated) return;
-    this.bpm = Math.round(simBpm);
-    this.emit();
-  }
-
   getState(): HeartRateState {
-    const simulated = !this.connected && this.useSimulated;
-    const displayedBpm = this.connected || simulated ? this.bpm : 0;
+    const displayedBpm = this.connected ? this.bpm : 0;
     const z = hrZoneInfo(displayedBpm || 95, this.maxHr);
     return {
       bpm: displayedBpm,
       connected: this.connected,
-      simulated,
       deviceName: this.deviceName,
       zone: z.zone,
-      zoneLabel: z.label,
+      zoneLabel: displayedBpm > 0 ? z.label : 'Brez HR',
       zoneColor: displayedBpm > 0 ? z.color : '#475569',
       error: this.error,
     };
@@ -95,7 +81,7 @@ export class HeartRateManager {
     this.error = null;
     const nav = navigator as NavigatorWithBluetooth;
     if (!nav.bluetooth) {
-      this.error = 'Web Bluetooth ni podprt v tem brskalniku (uporabite Chrome/Android).';
+      this.error = 'Web Bluetooth ni podprt v tem brskalniku (uporabite Chrome na Androidu ali Bluefy na iOS).';
       this.emit();
       return;
     }
@@ -110,6 +96,7 @@ export class HeartRateManager {
 
       device.addEventListener('gattserverdisconnected', () => {
         this.connected = false;
+        this.bpm = 0;
         this.deviceName = null;
         this.emit();
       });
@@ -135,7 +122,6 @@ export class HeartRateManager {
       this.emit();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Povezava z BLE pasom ni uspela.';
-      // Ne prikazuj agresivne napake, če je uporabnik sam zaprl okno izbire.
       if (!/cancelled|canceled/i.test(msg)) {
         this.error = msg;
       }
@@ -149,6 +135,7 @@ export class HeartRateManager {
       this.device.gatt.disconnect();
     }
     this.connected = false;
+    this.bpm = 0;
     this.deviceName = null;
     this.emit();
   }

@@ -2,11 +2,13 @@ import type {
   ClimbSnapshot,
   GeoPoint,
   GpxRoute,
+  MapBaseStyle,
   RoadGraph,
 } from '../types';
 import { gradeColor } from '../core/geo';
 
 const TILE_SIZE = 256;
+const AUTO_RECENTER_MS = 6000; // 6 sekund neaktivnosti -> gladka vrnitev na GPS lokacijo
 
 function latLonToWorldPx(lat: number, lon: number, zoom: number): { x: number; y: number } {
   const scale = TILE_SIZE * Math.pow(2, zoom);
@@ -17,55 +19,111 @@ function latLonToWorldPx(lat: number, lon: number, zoom: number): { x: number; y
   return { x, y };
 }
 
-function getHighwayWidth(highway: string): number {
+function worldPxToLatLon(x: number, y: number, zoom: number): GeoPoint {
+  const scale = TILE_SIZE * Math.pow(2, zoom);
+  const lon = (x / scale) * 360 - 180;
+  const n = Math.PI - (2 * Math.PI * y) / scale;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  return { lat, lon };
+}
+
+function getHighwayStyle(highway: string): { width: number; color: string; dashed?: boolean } {
   switch (highway) {
     case 'primary':
-      return 4.5;
+      return { width: 4.5, color: '#475569' };
     case 'secondary':
-      return 3.8;
+      return { width: 3.8, color: '#475569' };
     case 'tertiary':
-      return 3.2;
+      return { width: 3.2, color: '#3b4557' };
     case 'unclassified':
-      return 2.6;
+      return { width: 2.5, color: '#334155' };
     case 'residential':
-      return 2.2;
+      return { width: 2.1, color: '#2b3545' };
     case 'cycleway':
-      return 2.0;
+      return { width: 2.2, color: '#0ea5e9', dashed: true };
+    case 'track':
+      return { width: 2.0, color: '#78624b', dashed: true };
+    case 'path':
+      return { width: 1.5, color: '#6b5b49', dashed: true };
     default:
-      return 1.8;
+      return { width: 1.8, color: '#2d3748' };
   }
 }
 
-export interface MapViewCallbacks {
-  onToggleHeadingUp: () => void;
+function buildTileUrl(style: MapBaseStyle, z: number, x: number, y: number): string {
+  const sub = ['a', 'b', 'c'][(x + y) % 3];
+  if (style === 'cyclosm') {
+    return `https://${sub}.tile-cyclosm.openstreetmap.fr/cyclosm/${z}/${x}/${y}.png`;
+  }
+  if (style === 'opentopo') {
+    return `https://${sub}.tile.opentopomap.org/${z}/${x}/${y}.png`;
+  }
+  return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+}
+
+function tileFilterForStyle(style: MapBaseStyle): string {
+  if (style === 'cyclosm') {
+    // Temna OLED prilagoditev CyclOSM: ceste, makadami in izohipse ostanejo zelo jasni!
+    return 'invert(1) hue-rotate(180deg) brightness(0.82) contrast(1.06) saturate(0.85)';
+  }
+  if (style === 'opentopo') {
+    return 'invert(1) hue-rotate(180deg) brightness(0.84) contrast(1.08) saturate(0.75)';
+  }
+  return 'invert(1) hue-rotate(180deg) brightness(0.74) contrast(0.96) saturate(0.35)';
 }
 
 /**
- * Visoko-ločljivosten (DPR) Canvas vektorski zemljevid z neobvezno temno podlago.
- * - 100 % offline prijazen: v Načinu C izriše vse prenesene ceste iz IndexedDB.
- * - Aktivna pot je obarvana po težavnosti naklona (zelena / rumena / oranžna / rdeča).
- * - Stranski odcepi v spust so izrisani črtkano oranžno.
- * - Podpira vrtenje v smer vožnje (heading-up) in zoom + / −.
+ * Visoko-ločljivosten (DPR) interaktivni Canvas zemljevid:
+ * - Podlage: CyclOSM (kolesarska + makadam + gozdne poti), OpenTopoMap (izohipse + gozd), Temni OSM.
+ * - Prost premik s prsti/miško (pan) + 2-prstni pinch-zoom + kolešček.
+ * - Samodejno gladko vračanje na mojo GPS lokacijo po 6 sekundah neaktivnosti.
+ * - Izris celotne barvne linije do dejanskega vrha klanca + zastavica vrha.
  */
 export class MapView {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private resizeObserver: ResizeObserver;
-  private zoom = 15.2;
+
+  private zoom = 15.0;
+  private defaultZoom = 15.0;
   private headingUp = true;
   private tilesEnabled = true;
+  private baseStyle: MapBaseStyle = 'cyclosm';
   private anchorYRatio = 0.66;
+
+  // Stanje prostega premikanja (pan/pinch) in samodejnega vračanja
+  private freePan = false;
+  private panCenter: GeoPoint | null = null;
+  private lockedRotRad = 0;
+  private recenterTimer: number | null = null;
+  private recenterAnim: {
+    startMs: number;
+    durationMs: number;
+    fromLat: number;
+    fromLon: number;
+    fromZoom: number;
+  } | null = null;
+
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private lastPinchDist = 0;
 
   private tileCache = new Map<string, HTMLImageElement>();
   private tileFailed = new Set<string>();
 
   private lastSnapshot: ClimbSnapshot | null = null;
+  private fallbackCenter: GeoPoint = { lat: 45.956, lon: 13.6484 };
   private lastGraph: RoadGraph | null = null;
   private lastGpx: GpxRoute | null = null;
   private smoothHeadingRad: number | null = null;
 
-  constructor(canvas: HTMLCanvasElement) {
+  private onFreePanChange?: (isFreePan: boolean) => void;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    onFreePanChange?: (isFreePan: boolean) => void
+  ) {
     this.canvas = canvas;
+    this.onFreePanChange = onFreePanChange;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Map Canvas 2D context ni na voljo.');
     this.ctx = ctx;
@@ -76,27 +134,36 @@ export class MapView {
     if (canvas.parentElement) {
       this.resizeObserver.observe(canvas.parentElement);
     }
+
+    this.bindInteractions();
   }
 
   destroy(): void {
     this.resizeObserver.disconnect();
+    if (this.recenterTimer !== null) window.clearTimeout(this.recenterTimer);
   }
 
-  setZoom(zoom: number): void {
-    this.zoom = Math.max(12.5, Math.min(17.5, zoom));
+  setFallbackCenter(pt: GeoPoint): void {
+    this.fallbackCenter = pt;
+    this.redraw();
+  }
+
+  setZoom(zoom: number, fromUser = false): void {
+    this.zoom = Math.max(11.5, Math.min(18.0, zoom));
+    if (fromUser) {
+      this.scheduleAutoRecenter();
+    } else {
+      this.defaultZoom = this.zoom;
+    }
     this.redraw();
   }
 
   zoomIn(): void {
-    this.setZoom(this.zoom + 0.6);
+    this.setZoom(this.zoom + 0.65, true);
   }
 
   zoomOut(): void {
-    this.setZoom(this.zoom - 0.6);
-  }
-
-  getZoom(): number {
-    return this.zoom;
+    this.setZoom(this.zoom - 0.65, true);
   }
 
   setHeadingUp(val: boolean): void {
@@ -104,17 +171,192 @@ export class MapView {
     this.redraw();
   }
 
-  isHeadingUp(): boolean {
-    return this.headingUp;
-  }
-
   setTilesEnabled(val: boolean): void {
     this.tilesEnabled = val;
     this.redraw();
   }
 
+  setBaseStyle(style: MapBaseStyle): void {
+    if (this.baseStyle !== style) {
+      this.baseStyle = style;
+      this.tileCache.clear();
+      this.tileFailed.clear();
+      this.redraw();
+    }
+  }
+
   setAnchorYRatio(ratio: number): void {
     this.anchorYRatio = Math.max(0.25, Math.min(0.8, ratio));
+    this.redraw();
+  }
+
+  isFreePan(): boolean {
+    return this.freePan;
+  }
+
+  /** Takojšnja gladka vrnitev na uporabnikovo GPS lokacijo. */
+  recenterNow(): void {
+    if (this.recenterTimer !== null) {
+      window.clearTimeout(this.recenterTimer);
+      this.recenterTimer = null;
+    }
+    const target = this.getLiveCenter();
+    if (this.panCenter) {
+      this.recenterAnim = {
+        startMs: performance.now(),
+        durationMs: 420,
+        fromLat: this.panCenter.lat,
+        fromLon: this.panCenter.lon,
+        fromZoom: this.zoom,
+      };
+      this.freePan = false;
+      this.onFreePanChange?.(false);
+      this.stepRecenterAnim(target);
+    } else {
+      this.freePan = false;
+      this.zoom = this.defaultZoom;
+      this.onFreePanChange?.(false);
+      this.redraw();
+    }
+  }
+
+  private stepRecenterAnim(_target: GeoPoint): void {
+    const tick = () => {
+      if (!this.recenterAnim) return;
+      const now = performance.now();
+      const t = Math.min(1, (now - this.recenterAnim.startMs) / this.recenterAnim.durationMs);
+      const ease = 1 - Math.pow(1 - t, 3);
+      const live = this.getLiveCenter();
+      this.panCenter = {
+        lat: this.recenterAnim.fromLat + (live.lat - this.recenterAnim.fromLat) * ease,
+        lon: this.recenterAnim.fromLon + (live.lon - this.recenterAnim.fromLon) * ease,
+      };
+      this.zoom =
+        this.recenterAnim.fromZoom + (this.defaultZoom - this.recenterAnim.fromZoom) * ease;
+      this.redraw();
+      if (t < 1) {
+        requestAnimationFrame(tick);
+      } else {
+        this.recenterAnim = null;
+        this.panCenter = null;
+        this.redraw();
+      }
+    };
+    requestAnimationFrame(tick);
+  }
+
+  private getLiveCenter(): GeoPoint {
+    if (this.lastSnapshot) {
+      return { lat: this.lastSnapshot.lat, lon: this.lastSnapshot.lon };
+    }
+    return this.fallbackCenter;
+  }
+
+  private enterFreePan(): void {
+    this.recenterAnim = null;
+    if (!this.freePan) {
+      this.freePan = true;
+      this.panCenter = { ...this.getLiveCenter() };
+      this.lockedRotRad = this.headingUp ? (this.smoothHeadingRad ?? 0) : 0;
+      this.onFreePanChange?.(true);
+    }
+    this.scheduleAutoRecenter();
+  }
+
+  private scheduleAutoRecenter(): void {
+    if (this.recenterTimer !== null) {
+      window.clearTimeout(this.recenterTimer);
+    }
+    this.recenterTimer = window.setTimeout(() => {
+      this.recenterTimer = null;
+      if (this.activePointers.size === 0) {
+        this.recenterNow();
+      } else {
+        this.scheduleAutoRecenter();
+      }
+    }, AUTO_RECENTER_MS);
+  }
+
+  private bindInteractions(): void {
+    const el = this.canvas;
+    el.style.touchAction = 'none';
+
+    el.addEventListener('pointerdown', (e) => {
+      el.setPointerCapture(e.pointerId);
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      }
+    });
+
+    el.addEventListener('pointermove', (e) => {
+      const prev = this.activePointers.get(e.pointerId);
+      if (!prev) return;
+
+      const curr = { x: e.clientX, y: e.clientY };
+
+      if (this.activePointers.size === 1) {
+        const dx = curr.x - prev.x;
+        const dy = curr.y - prev.y;
+        if (Math.hypot(dx, dy) > 1.2) {
+          this.enterFreePan();
+          this.panByScreenDelta(dx, dy);
+        }
+      } else if (this.activePointers.size === 2) {
+        this.activePointers.set(e.pointerId, curr);
+        const pts = Array.from(this.activePointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.lastPinchDist > 10 && dist > 10) {
+          const ratio = dist / this.lastPinchDist;
+          this.enterFreePan();
+          this.zoom = Math.max(11.5, Math.min(18.0, this.zoom + Math.log2(ratio)));
+          this.redraw();
+        }
+        this.lastPinchDist = dist;
+        return;
+      }
+
+      this.activePointers.set(e.pointerId, curr);
+    });
+
+    const endPointer = (e: PointerEvent) => {
+      this.activePointers.delete(e.pointerId);
+      if (this.activePointers.size < 2) {
+        this.lastPinchDist = 0;
+      }
+      if (this.freePan && this.activePointers.size === 0) {
+        this.scheduleAutoRecenter();
+      }
+    };
+
+    el.addEventListener('pointerup', endPointer);
+    el.addEventListener('pointercancel', endPointer);
+
+    el.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        this.enterFreePan();
+        const delta = e.deltaY < 0 ? 0.45 : -0.45;
+        this.zoom = Math.max(11.5, Math.min(18.0, this.zoom + delta));
+        this.redraw();
+      },
+      { passive: false }
+    );
+  }
+
+  private panByScreenDelta(dx: number, dy: number): void {
+    const center = this.panCenter ?? this.getLiveCenter();
+    const rot = this.lockedRotRad;
+    // Obratna rotacija zaslonskega premika v koordinatni sistem zemljevida.
+    const cos = Math.cos(-rot);
+    const sin = Math.sin(-rot);
+    const wxDelta = dx * cos - dy * sin;
+    const wyDelta = dx * sin + dy * cos;
+
+    const world = latLonToWorldPx(center.lat, center.lon, this.zoom);
+    this.panCenter = worldPxToLatLon(world.x - wxDelta, world.y - wyDelta, this.zoom);
     this.redraw();
   }
 
@@ -133,7 +375,7 @@ export class MapView {
     const maxTile = 1 << z;
     if (y < 0 || y >= maxTile) return null;
     const wrappedX = ((x % maxTile) + maxTile) % maxTile;
-    const key = `${z}/${wrappedX}/${y}`;
+    const key = `${this.baseStyle}/${z}/${wrappedX}/${y}`;
     if (this.tileFailed.has(key)) return null;
 
     const cached = this.tileCache.get(key);
@@ -143,17 +385,14 @@ export class MapView {
 
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.src = `https://tile.openstreetmap.org/${z}/${wrappedX}/${y}.png`;
-    img.onload = () => {
-      this.redraw();
-    };
+    img.src = buildTileUrl(this.baseStyle, z, wrappedX, y);
+    img.onload = () => this.redraw();
     img.onerror = () => {
       this.tileFailed.add(key);
     };
     this.tileCache.set(key, img);
 
-    // Omeji pomnilnik na zadnjih 64 ploščic.
-    if (this.tileCache.size > 64) {
+    if (this.tileCache.size > 80) {
       const oldest = this.tileCache.keys().next().value;
       if (oldest) this.tileCache.delete(oldest);
     }
@@ -176,62 +415,60 @@ export class MapView {
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // OLED temno ozadje zemljevida
     ctx.fillStyle = '#06080c';
     ctx.fillRect(0, 0, width, height);
 
     const snap = this.lastSnapshot;
-    if (!snap) {
-      ctx.fillStyle = '#6b7280';
-      ctx.font = '600 13px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('Čakam na pozicijo za zemljevid…', width / 2, height / 2);
-      return;
+    const livePos = this.getLiveCenter();
+    const cameraPos = this.panCenter ?? livePos;
+
+    if (snap && !this.freePan) {
+      const targetRad = this.headingUp ? (-snap.headingDeg * Math.PI) / 180 : 0;
+      if (this.smoothHeadingRad === null) {
+        this.smoothHeadingRad = targetRad;
+      } else {
+        let delta = targetRad - this.smoothHeadingRad;
+        while (delta > Math.PI) delta -= Math.PI * 2;
+        while (delta < -Math.PI) delta += Math.PI * 2;
+        this.smoothHeadingRad += delta * 0.28;
+      }
     }
 
-    // Glajena rotacija v smer vožnje (heading-up).
-    const targetRad = this.headingUp ? (-snap.headingDeg * Math.PI) / 180 : 0;
-    if (this.smoothHeadingRad === null) {
-      this.smoothHeadingRad = targetRad;
-    } else {
-      let delta = targetRad - this.smoothHeadingRad;
-      while (delta > Math.PI) delta -= Math.PI * 2;
-      while (delta < -Math.PI) delta += Math.PI * 2;
-      this.smoothHeadingRad += delta * 0.28;
-    }
-    const rotRad = this.headingUp ? this.smoothHeadingRad : 0;
+    const rotRad = this.freePan
+      ? this.lockedRotRad
+      : this.headingUp
+        ? (this.smoothHeadingRad ?? 0)
+        : 0;
 
-    // Kolesarjeva pozicija je prilagojena postavitvi (da ni nikoli pokrita s spodnjimi karticami).
     const anchorX = width * 0.5;
-    const anchorY = this.headingUp ? height * this.anchorYRatio : height * Math.min(0.5, this.anchorYRatio);
+    const anchorY =
+      this.freePan || !this.headingUp
+        ? height * Math.min(0.5, this.anchorYRatio)
+        : height * this.anchorYRatio;
 
-    const riderWorld = latLonToWorldPx(snap.lat, snap.lon, this.zoom);
+    const camWorld = latLonToWorldPx(cameraPos.lat, cameraPos.lon, this.zoom);
 
     ctx.save();
     ctx.translate(anchorX, anchorY);
     ctx.rotate(rotRad);
-    ctx.translate(-riderWorld.x, -riderWorld.y);
+    ctx.translate(-camWorld.x, -camWorld.y);
 
-    // 1) Neobvezna temna spletna podlaga (tiho preskoči v offline načinu)
+    // 1) Podlaga (CyclOSM / OpenTopoMap / Temni OSM)
     if (this.tilesEnabled && navigator.onLine) {
-      const tileZ = Math.max(12, Math.min(17, Math.round(this.zoom)));
+      const maxZ = this.baseStyle === 'opentopo' ? 16 : 17;
+      const tileZ = Math.max(11, Math.min(maxZ, Math.round(this.zoom)));
       const tileScale = Math.pow(2, this.zoom - tileZ);
       const drawSize = TILE_SIZE * tileScale;
-      const radiusPx = Math.hypot(width, height) * 0.85;
+      const radiusPx = Math.hypot(width, height) * 0.9;
 
-      const minWorldX = riderWorld.x - radiusPx;
-      const maxWorldX = riderWorld.x + radiusPx;
-      const minWorldY = riderWorld.y - radiusPx;
-      const maxWorldY = riderWorld.y + radiusPx;
-
-      const tx0 = Math.floor(minWorldX / drawSize);
-      const tx1 = Math.floor(maxWorldX / drawSize);
-      const ty0 = Math.floor(minWorldY / drawSize);
-      const ty1 = Math.floor(maxWorldY / drawSize);
+      const tx0 = Math.floor((camWorld.x - radiusPx) / drawSize);
+      const tx1 = Math.floor((camWorld.x + radiusPx) / drawSize);
+      const ty0 = Math.floor((camWorld.y - radiusPx) / drawSize);
+      const ty1 = Math.floor((camWorld.y + radiusPx) / drawSize);
 
       ctx.save();
-      ctx.globalAlpha = 0.72;
-      ctx.filter = 'invert(1) hue-rotate(180deg) brightness(0.74) contrast(0.95) saturate(0.35)';
+      ctx.globalAlpha = 0.78;
+      ctx.filter = tileFilterForStyle(this.baseStyle);
       for (let tx = tx0; tx <= tx1; tx++) {
         for (let ty = ty0; ty <= ty1; ty++) {
           const img = this.getTile(tileZ, tx, ty);
@@ -252,11 +489,11 @@ export class MapView {
       // Subtilna offline mreža
       const gridStep = 120;
       const radiusPx = Math.hypot(width, height);
-      const gx0 = Math.floor((riderWorld.x - radiusPx) / gridStep) * gridStep;
-      const gx1 = Math.ceil((riderWorld.x + radiusPx) / gridStep) * gridStep;
-      const gy0 = Math.floor((riderWorld.y - radiusPx) / gridStep) * gridStep;
-      const gy1 = Math.ceil((riderWorld.y + radiusPx) / gridStep) * gridStep;
-      ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+      const gx0 = Math.floor((camWorld.x - radiusPx) / gridStep) * gridStep;
+      const gx1 = Math.ceil((camWorld.x + radiusPx) / gridStep) * gridStep;
+      const gy0 = Math.floor((camWorld.y - radiusPx) / gridStep) * gridStep;
+      const gy1 = Math.ceil((camWorld.y + radiusPx) / gridStep) * gridStep;
+      ctx.strokeStyle = 'rgba(255,255,255,0.05)';
       ctx.lineWidth = 1;
       for (let x = gx0; x <= gx1; x += gridStep) {
         ctx.beginPath();
@@ -272,61 +509,92 @@ export class MapView {
       }
     }
 
-    // 2) Osnovna cestna mreža (Mode A / Mode C offline graf)
-    if (this.lastGraph && (snap.mode === 'test' || snap.mode === 'local')) {
-      const viewRadiusPx = Math.hypot(width, height) * 0.9;
+    // 2) Offline vektorska cestna + gozdna mreža (riši samo ko smo offline ali je spletna podlaga izklopljena;
+    //    ko so CyclOSM/OpenTopo ploščice vklopljene in smo online, so vse ceste in steze že v podlagi -> 60 fps!).
+    const showVectorBackdrop =
+      Boolean(this.lastGraph) && (!this.tilesEnabled || !navigator.onLine);
+    if (showVectorBackdrop && this.lastGraph) {
+      const graph = this.lastGraph;
+      const topLeft = worldPxToLatLon(
+        camWorld.x - Math.hypot(width, height) * 0.6,
+        camWorld.y - Math.hypot(width, height) * 0.6,
+        this.zoom
+      );
+      const botRight = worldPxToLatLon(
+        camWorld.x + Math.hypot(width, height) * 0.6,
+        camWorld.y + Math.hypot(width, height) * 0.6,
+        this.zoom
+      );
+      const g = graph.gridCellDeg;
+      const minLatCell = Math.floor(Math.min(topLeft.lat, botRight.lat) / g);
+      const maxLatCell = Math.floor(Math.max(topLeft.lat, botRight.lat) / g);
+      const minLonCell = Math.floor(Math.min(topLeft.lon, botRight.lon) / g);
+      const maxLonCell = Math.floor(Math.max(topLeft.lon, botRight.lon) / g);
+
+      const skipMinor = this.zoom < 13.6;
+      const buckets = new Map<
+        string,
+        { style: { width: number; color: string; dashed?: boolean }; segs: number[] }
+      >();
+      const drawnPairs = new Set<string>();
+      let edgeCount = 0;
+
+      outer: for (let la = minLatCell; la <= maxLatCell; la++) {
+        for (let lo = minLonCell; lo <= maxLonCell; lo++) {
+          const cellEdges = graph.spatialGrid.get(`${la}:${lo}`);
+          if (!cellEdges) continue;
+          for (const edge of cellEdges) {
+            if (skipMinor && (edge.highway === 'path' || edge.highway === 'residential')) {
+              continue;
+            }
+            const pairKey =
+              edge.from < edge.to ? `${edge.from}|${edge.to}` : `${edge.to}|${edge.from}`;
+            if (drawnPairs.has(pairKey)) continue;
+            drawnPairs.add(pairKey);
+
+            const a = graph.nodes.get(edge.from);
+            const b = graph.nodes.get(edge.to);
+            if (!a || !b) continue;
+
+            const pa = latLonToWorldPx(a.lat, a.lon, this.zoom);
+            const pb = latLonToWorldPx(b.lat, b.lon, this.zoom);
+            const st = getHighwayStyle(edge.highway);
+            const bKey = `${st.color}|${st.width}|${st.dashed ? 1 : 0}`;
+            let bucket = buckets.get(bKey);
+            if (!bucket) {
+              bucket = { style: st, segs: [] };
+              buckets.set(bKey, bucket);
+            }
+            bucket.segs.push(pa.x, pa.y, pb.x, pb.y);
+            if (++edgeCount >= 3500) break outer;
+          }
+        }
+      }
+
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-
-      const drawnPairs = new Set<string>();
-      for (const edge of this.lastGraph.edges.values()) {
-        const pairKey = edge.from < edge.to ? `${edge.from}|${edge.to}` : `${edge.to}|${edge.from}`;
-        if (drawnPairs.has(pairKey)) continue;
-        drawnPairs.add(pairKey);
-
-        const a = this.lastGraph.nodes.get(edge.from);
-        const b = this.lastGraph.nodes.get(edge.to);
-        if (!a || !b) continue;
-
-        const pa = latLonToWorldPx(a.lat, a.lon, this.zoom);
-        const pb = latLonToWorldPx(b.lat, b.lon, this.zoom);
-
-        if (
-          Math.abs(pa.x - riderWorld.x) > viewRadiusPx &&
-          Math.abs(pb.x - riderWorld.x) > viewRadiusPx
-        ) {
-          continue;
-        }
-        if (
-          Math.abs(pa.y - riderWorld.y) > viewRadiusPx &&
-          Math.abs(pb.y - riderWorld.y) > viewRadiusPx
-        ) {
-          continue;
-        }
-
-        const w = getHighwayWidth(edge.highway);
-        ctx.strokeStyle = 'rgba(0,0,0,0.65)';
-        ctx.lineWidth = w + 2.5;
+      for (const { style, segs } of buckets.values()) {
+        ctx.save();
+        if (style.dashed) ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = style.color;
+        ctx.lineWidth = style.width;
+        ctx.globalAlpha = 0.9;
         ctx.beginPath();
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
+        for (let i = 0; i < segs.length; i += 4) {
+          ctx.moveTo(segs[i], segs[i + 1]);
+          ctx.lineTo(segs[i + 2], segs[i + 3]);
+        }
         ctx.stroke();
-
-        ctx.strokeStyle = snap.mode === 'test' ? '#334155' : '#2a3342';
-        ctx.lineWidth = w;
-        ctx.beginPath();
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
-        ctx.stroke();
+        ctx.restore();
       }
     }
 
-    // 3) Celotna GPX pot v ozadju (če je aktivna)
-    if (this.lastGpx && snap.mode === 'gpx' && this.lastGpx.points.length > 1) {
+    // 3) Celotna načrtovana ali GPX pot v ozadju
+    if (this.lastGpx && this.lastGpx.points.length > 1) {
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.lineWidth = 4.5;
       ctx.beginPath();
       this.lastGpx.points.forEach((pt, idx) => {
         const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
@@ -336,95 +604,91 @@ export class MapView {
       ctx.stroke();
     }
 
-    // 4) Alternativni odcepi (npr. izhod v spust črtkano oranžno)
-    for (const branch of snap.branchOverlays) {
-      if (branch.coords.length < 2) continue;
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.setLineDash([7, 7]);
-      ctx.strokeStyle = branch.isDescent ? '#f97316' : '#38bdf8';
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      branch.coords.forEach((pt, idx) => {
-        const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
-        if (idx === 0) ctx.moveTo(p.x, p.y);
-        else ctx.lineTo(p.x, p.y);
-      });
-      ctx.stroke();
-      ctx.restore();
-
-      // Diamantna oznaka na začetku odcepa
-      const start = latLonToWorldPx(branch.coords[0].lat, branch.coords[0].lon, this.zoom);
-      ctx.fillStyle = branch.isDescent ? '#f97316' : '#38bdf8';
-      ctx.strokeStyle = '#000000';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(start.x, start.y - 7);
-      ctx.lineTo(start.x + 7, start.y);
-      ctx.lineTo(start.x, start.y + 7);
-      ctx.lineTo(start.x - 7, start.y);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // 5) Aktivna pot obarvana po težavnosti naklona
-    if (snap.routeOverlay.length >= 2) {
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      // Črno ogrodje za visoko čitljivost
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
-      ctx.lineWidth = 10;
-      ctx.beginPath();
-      snap.routeOverlay.forEach((pt, idx) => {
-        const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
-        if (idx === 0) ctx.moveTo(p.x, p.y);
-        else ctx.lineTo(p.x, p.y);
-      });
-      ctx.stroke();
-
-      // Barvni segmenti
-      for (let i = 0; i < snap.routeOverlay.length - 1; i++) {
-        const a = snap.routeOverlay[i];
-        const b = snap.routeOverlay[i + 1];
-        const pa = latLonToWorldPx(a.lat, a.lon, this.zoom);
-        const pb = latLonToWorldPx(b.lat, b.lon, this.zoom);
-        ctx.strokeStyle = gradeColor((a.gradePct + b.gradePct) * 0.5);
-        ctx.lineWidth = 5.5;
+    // 4) Alternativni odcepi (črtkano oranžno v spust)
+    if (snap) {
+      for (const branch of snap.branchOverlays) {
+        if (branch.coords.length < 2) continue;
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.setLineDash([7, 7]);
+        ctx.strokeStyle = branch.isDescent ? '#f97316' : '#38bdf8';
+        ctx.lineWidth = 4;
         ctx.beginPath();
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
+        branch.coords.forEach((pt, idx) => {
+          const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
+          if (idx === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
         ctx.stroke();
+        ctx.restore();
+
+        const start = latLonToWorldPx(branch.coords[0].lat, branch.coords[0].lon, this.zoom);
+        ctx.fillStyle = branch.isDescent ? '#f97316' : '#38bdf8';
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(start.x, start.y - 7);
+        ctx.lineTo(start.x + 7, start.y);
+        ctx.lineTo(start.x, start.y + 7);
+        ctx.lineTo(start.x - 7, start.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // 5) Aktivna pot obarvana po težavnosti naklona VSE DO DEJANSKEGA VRHA
+      if (snap.routeOverlay.length >= 2) {
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+        ctx.lineWidth = 10;
+        ctx.beginPath();
+        snap.routeOverlay.forEach((pt, idx) => {
+          const p = latLonToWorldPx(pt.lat, pt.lon, this.zoom);
+          if (idx === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        ctx.stroke();
+
+        for (let i = 0; i < snap.routeOverlay.length - 1; i++) {
+          const a = snap.routeOverlay[i];
+          const b = snap.routeOverlay[i + 1];
+          const pa = latLonToWorldPx(a.lat, a.lon, this.zoom);
+          const pb = latLonToWorldPx(b.lat, b.lon, this.zoom);
+          ctx.strokeStyle = gradeColor((a.gradePct + b.gradePct) * 0.5);
+          ctx.lineWidth = 5.5;
+          ctx.beginPath();
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.stroke();
+        }
+      }
+
+      // 6) Zastavica dejanskega vrha klanca
+      if (snap.summitPoint) {
+        this.drawSummitMarker(ctx, snap.summitPoint, rotRad);
       }
     }
 
-    // 6) Oznaka vrha klanca (zastavica), če je na voljo
-    if (snap.summitPoint) {
-      this.drawSummitMarker(ctx, snap.summitPoint, rotRad);
-    }
-
-    ctx.restore();
-
-    // 7) Kolesarjeva pozicija (vedno usmerjena glede na heading-up / sever)
-    const riderAngle = this.headingUp ? 0 : (snap.headingDeg * Math.PI) / 180;
-    const riderColor = snap.currentGradePct >= 0 ? gradeColor(snap.currentGradePct) : '#38bdf8';
+    // 7) Kolesarjeva dejanska GPS pozicija (v svetovnih koordinatah, da ostane na pravem mestu med pan-anjem!)
+    const riderWorld = latLonToWorldPx(livePos.lat, livePos.lon, this.zoom);
+    const riderHeadingRad = snap ? (snap.headingDeg * Math.PI) / 180 : 0;
+    const riderColor =
+      snap && snap.currentGradePct >= 0 ? gradeColor(snap.currentGradePct) : '#38bdf8';
 
     ctx.save();
-    ctx.translate(anchorX, anchorY);
-    ctx.rotate(riderAngle);
+    ctx.translate(riderWorld.x, riderWorld.y);
+    ctx.rotate(riderHeadingRad);
 
-    // Subtilen sij okoli kolesarja
     const halo = ctx.createRadialGradient(0, 0, 4, 0, 0, 26);
-    halo.addColorStop(0, `${riderColor}88`);
+    halo.addColorStop(0, `${riderColor}99`);
     halo.addColorStop(1, `${riderColor}00`);
     ctx.fillStyle = halo;
     ctx.beginPath();
     ctx.arc(0, 0, 26, 0, Math.PI * 2);
     ctx.fill();
 
-    // Ostra puščica smeri
     ctx.fillStyle = '#000000';
     ctx.beginPath();
     ctx.moveTo(0, -15);
@@ -444,6 +708,7 @@ export class MapView {
     ctx.fill();
 
     ctx.restore();
+    ctx.restore();
   }
 
   private drawSummitMarker(
@@ -454,14 +719,13 @@ export class MapView {
     const p = latLonToWorldPx(summit.lat, summit.lon, this.zoom);
     ctx.save();
     ctx.translate(p.x, p.y);
-    // Zadrži zastavico pokonci ne glede na vrtenje zemljevida.
     ctx.rotate(-mapRotRad);
 
     ctx.fillStyle = '#ef4444';
     ctx.strokeStyle = '#000000';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.arc(0, 0, 9, 0, Math.PI * 2);
+    ctx.arc(0, 0, 10, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 

@@ -1,76 +1,124 @@
-import type { SavedGraphMeta, SerializedGraph } from '../types';
+import type { RoadTileData } from '../types';
 
 const DB_NAME = 'vrhomer-offline-db';
-const DB_VERSION = 1;
-const STORE_NAME = 'graphs';
+const DB_VERSION = 2;
+const ROAD_TILES_STORE = 'road_tiles';
+const TERRAIN_TILES_STORE = 'terrain_tiles';
+
+interface TerrainTileRecord {
+  key: string; // "z/x/y"
+  blob: Blob;
+  createdAt: number;
+}
+
+let dbPromise: Promise<IDBDatabase> | null = null;
 
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB ni na voljo.'));
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error ?? new Error('IndexedDB ni na voljo.'));
+    };
     req.onsuccess = () => resolve(req.result);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(ROAD_TILES_STORE)) {
+        db.createObjectStore(ROAD_TILES_STORE, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(TERRAIN_TILES_STORE)) {
+        db.createObjectStore(TERRAIN_TILES_STORE, { keyPath: 'key' });
       }
     };
   });
+  return dbPromise;
 }
 
-export async function saveGraphToDb(graph: SerializedGraph): Promise<void> {
+export async function saveRoadTile(tile: RoadTileData): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).put(graph);
+    const tx = db.transaction(ROAD_TILES_STORE, 'readwrite');
+    tx.objectStore(ROAD_TILES_STORE).put(tile);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('Shranjevanje v IndexedDB ni uspelo.'));
+    tx.onerror = () => reject(tx.error ?? new Error('Shranjevanje ploščice ni uspelo.'));
   });
 }
 
-export async function loadGraphFromDb(
-  id: string
-): Promise<SerializedGraph | null> {
+export async function loadRoadTile(key: string): Promise<RoadTileData | null> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).get(id);
-    req.onsuccess = () => resolve((req.result as SerializedGraph) ?? null);
-    req.onerror = () => reject(req.error ?? new Error('Branje iz IndexedDB ni uspelo.'));
+    const tx = db.transaction(ROAD_TILES_STORE, 'readonly');
+    const req = tx.objectStore(ROAD_TILES_STORE).get(key);
+    req.onsuccess = () => resolve((req.result as RoadTileData) ?? null);
+    req.onerror = () => reject(req.error ?? new Error('Branje ploščice ni uspelo.'));
   });
 }
 
-export async function listSavedGraphs(): Promise<SavedGraphMeta[]> {
+export async function listRoadTileKeys(): Promise<string[]> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).getAll();
+    const tx = db.transaction(ROAD_TILES_STORE, 'readonly');
+    const req = tx.objectStore(ROAD_TILES_STORE).getAllKeys();
+    req.onsuccess = () => resolve((req.result as string[]) ?? []);
+    req.onerror = () => reject(req.error ?? new Error('Branje ključev ni uspelo.'));
+  });
+}
+
+export async function saveTerrainTileBlob(key: string, blob: Blob): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(TERRAIN_TILES_STORE, 'readwrite');
+    const rec: TerrainTileRecord = { key, blob, createdAt: Date.now() };
+    tx.objectStore(TERRAIN_TILES_STORE).put(rec);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Shranjevanje višinske ploščice ni uspelo.'));
+  });
+}
+
+export async function loadTerrainTileBlob(key: string): Promise<Blob | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(TERRAIN_TILES_STORE, 'readonly');
+    const req = tx.objectStore(TERRAIN_TILES_STORE).get(key);
     req.onsuccess = () => {
-      const rows = (req.result as SerializedGraph[]) ?? [];
-      const metas = rows
-        .map<SavedGraphMeta>((g) => ({
-          id: g.id,
-          name: g.name,
-          createdAt: g.createdAt,
-          centerLat: g.centerLat,
-          centerLon: g.centerLon,
-          radiusKm: g.radiusKm,
-          nodeCount: g.nodes.length,
-          edgeCount: g.edges.length,
-        }))
-        .sort((a, b) => b.createdAt - a.createdAt);
-      resolve(metas);
+      const rec = req.result as TerrainTileRecord | undefined;
+      resolve(rec?.blob ?? null);
     };
-    req.onerror = () => reject(req.error ?? new Error('Branje seznama grafov ni uspelo.'));
+    req.onerror = () => reject(req.error ?? new Error('Branje višinske ploščice ni uspelo.'));
   });
 }
 
-export async function deleteGraphFromDb(id: string): Promise<void> {
+export async function getOfflineStorageStats(): Promise<{
+  roadTileCount: number;
+  terrainTileCount: number;
+  approxMb: number;
+}> {
+  const db = await openDb();
+  const roadCount = await new Promise<number>((resolve) => {
+    const tx = db.transaction(ROAD_TILES_STORE, 'readonly');
+    const req = tx.objectStore(ROAD_TILES_STORE).count();
+    req.onsuccess = () => resolve(req.result ?? 0);
+    req.onerror = () => resolve(0);
+  });
+  const terrainCount = await new Promise<number>((resolve) => {
+    const tx = db.transaction(TERRAIN_TILES_STORE, 'readonly');
+    const req = tx.objectStore(TERRAIN_TILES_STORE).count();
+    req.onsuccess = () => resolve(req.result ?? 0);
+    req.onerror = () => resolve(0);
+  });
+  // Povprečna 5x5 km cestna ploščica ~1,1 MB, z13 Terrarium PNG ~0,11 MB.
+  const approxMb = roadCount * 1.1 + terrainCount * 0.11;
+  return { roadTileCount: roadCount, terrainTileCount: terrainCount, approxMb };
+}
+
+export async function clearAllOfflineTiles(): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    tx.objectStore(STORE_NAME).delete(id);
+    const tx = db.transaction([ROAD_TILES_STORE, TERRAIN_TILES_STORE], 'readwrite');
+    tx.objectStore(ROAD_TILES_STORE).clear();
+    tx.objectStore(TERRAIN_TILES_STORE).clear();
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('Brisanje grafa ni uspelo.'));
+    tx.onerror = () => reject(tx.error ?? new Error('Brisanje predpomnilnika ni uspelo.'));
   });
 }

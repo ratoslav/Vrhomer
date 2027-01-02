@@ -2,7 +2,6 @@ import type {
   BranchOption,
   BranchOverlay,
   ClimbSnapshot,
-  DataMode,
   DirectedEdge,
   GeoPoint,
   GpxRoute,
@@ -20,6 +19,7 @@ import {
   clamp,
   formatDistanceShort,
   formatSlNumber,
+  haversineMeters,
   headingDiffDeg,
   lerp,
   projectPointToSegment,
@@ -30,10 +30,21 @@ import { queryNearbyEdges } from './graph';
 const LOOKAHEAD_METERS = 1500;
 const PROFILE_STEP_METERS = 25;
 const CURRENT_GRADE_WINDOW = 50;
-const MAX_SUMMIT_SCAN_METERS = 12000;
+const MAX_SUMMIT_SCAN_METERS = 25000;
+
+// Pragova za potrditev DEJANSKEGA vrha klanca (ClimbPro slog):
+const SUMMIT_DESCENT_DROP_M = 25; // pravi spust ≥ 25 m pod vrhom
+const SUMMIT_FLAT_PLATEAU_M = 350; // ali ≥ 350 m brez novega maksimuma (< 1,5 %)
+
+export interface SummitLockState {
+  lat: number;
+  lon: number;
+  ele: number;
+  lastDistMeters: number;
+}
 
 interface PathPoint {
-  dist: number; // razdalja od trenutne pozicije (m)
+  dist: number;
   ele: number;
   lat: number;
   lon: number;
@@ -52,23 +63,26 @@ interface ForwardTrace {
     selectedEdge: DirectedEdge;
     otherEdges: DirectedEdge[];
   }>;
+  reachedDeadEnd: boolean;
 }
 
 function getHighwayPriority(highway: string): number {
   switch (highway) {
     case 'primary':
-      return 6;
+      return 7;
     case 'secondary':
-      return 5;
+      return 6;
     case 'tertiary':
-      return 4;
+      return 5;
     case 'unclassified':
-      return 3;
+      return 4;
     case 'residential':
-      return 2;
+      return 3;
     case 'cycleway':
-      return 2;
+      return 3;
     case 'track':
+      return 2;
+    case 'path':
       return 1;
     default:
       return 1;
@@ -86,10 +100,7 @@ export function matchPositionToGraph(
   if (candidates.length === 0) {
     candidates = queryNearbyEdges(graph, lat, lon, 3);
   }
-  if (candidates.length === 0) {
-    // Fallback za zelo oddaljene ali majhne grafe.
-    candidates = Array.from(graph.edges.values());
-  }
+  if (candidates.length === 0) return null;
 
   let bestScore = Number.POSITIVE_INFINITY;
   let bestMatch: MatchInfo | null = null;
@@ -104,7 +115,6 @@ export function matchPositionToGraph(
 
     if (headingDeg !== null && Number.isFinite(headingDeg)) {
       const diff = headingDiffDeg(headingDeg, edge.bearing);
-      // Močno kaznuj nasprotno smer vožnje, rahlo kaznuj bočne ceste.
       score += diff > 100 ? 60 + diff * 0.45 : diff * 0.35;
     }
 
@@ -143,28 +153,37 @@ function getForwardOptions(
   arrivingBearing: number
 ): DirectedEdge[] {
   const outs = graph.outEdges.get(nodeId) ?? [];
-  const filtered = outs.filter((e) => {
+  return outs.filter((e) => {
     if (e.to === prevNodeId) return false;
     return headingDiffDeg(arrivingBearing, e.bearing) < 135;
   });
-  return filtered;
 }
 
 function pickDefaultEdge(
   options: DirectedEdge[],
-  arrivingBearing: number
+  arrivingBearing: number,
+  currentRoadName?: string,
+  currentHighway?: string
 ): DirectedEdge {
   if (options.length === 1) return options[0];
 
+  const currPrio = currentHighway ? getHighwayPriority(currentHighway) : 3;
   let best = options[0];
   let bestScore = Number.POSITIVE_INFINITY;
 
   for (const edge of options) {
     const turn = headingDiffDeg(arrivingBearing, edge.bearing);
     let score = turn;
-    // Rahla prednost glavni testni veji (v Načinu A) in višjemu rangu ceste.
-    if (edge.isMainTestBranch) score -= 28;
-    score -= getHighwayPriority(edge.highway) * 3;
+
+    // Močna prednost nadaljevanju iste poimenovane ceste.
+    if (currentRoadName && edge.name && edge.name === currentRoadName) {
+      score -= 35;
+    }
+    // Prednost podobnemu ali višjemu razredu ceste (da glavna cesta ne zavije na stezico).
+    const prio = getHighwayPriority(edge.highway);
+    if (prio === currPrio) score -= 12;
+    else score -= prio * 2.5;
+
     if (score < bestScore) {
       bestScore = score;
       best = edge;
@@ -177,9 +196,7 @@ function traceForward(
   graph: RoadGraph,
   startEdge: DirectedEdge,
   startT: number,
-  maxDistMeters: number,
-  preferredTurns: Map<string, string>,
-  overrideFirstChoice?: { nodeId: string; edgeId: string }
+  maxDistMeters: number
 ): ForwardTrace {
   const a = graph.nodes.get(startEdge.from)!;
   const b = graph.nodes.get(startEdge.to)!;
@@ -204,6 +221,8 @@ function traceForward(
   let currNodeId = b.id;
   let prevNodeId = a.id;
   let arrivingBearing = startEdge.bearing;
+  let currRoadName = startEdge.name;
+  let currHighway = startEdge.highway;
   const visitedEdges = new Set<string>([startEdge.id]);
 
   points.push({
@@ -217,25 +236,22 @@ function traceForward(
   });
 
   let guard = 0;
-  while (dist < maxDistMeters && guard++ < 400) {
+  let reachedDeadEnd = false;
+  while (dist < maxDistMeters && guard++ < 4000) {
     const options = getForwardOptions(graph, currNodeId, prevNodeId, arrivingBearing)
       .filter((e) => !visitedEdges.has(e.id));
 
-    if (options.length === 0) break;
+    if (options.length === 0) {
+      reachedDeadEnd = true;
+      break;
+    }
 
-    let selected: DirectedEdge | undefined;
-    if (overrideFirstChoice && overrideFirstChoice.nodeId === currNodeId) {
-      selected = options.find((e) => e.id === overrideFirstChoice.edgeId);
-    }
-    if (!selected) {
-      const userChoiceEdgeId = preferredTurns.get(currNodeId);
-      if (userChoiceEdgeId) {
-        selected = options.find((e) => e.id === userChoiceEdgeId);
-      }
-    }
-    if (!selected) {
-      selected = pickDefaultEdge(options, arrivingBearing);
-    }
+    const selected = pickDefaultEdge(
+      options,
+      arrivingBearing,
+      currRoadName,
+      currHighway
+    );
 
     if (options.length >= 2) {
       junctions.push({
@@ -244,18 +260,23 @@ function traceForward(
         arrivingBearing,
         prevNodeId,
         selectedEdge: selected,
-        otherEdges: options.filter((e) => e.id !== selected!.id),
+        otherEdges: options.filter((e) => e.id !== selected.id),
       });
     }
 
     const nextNode = graph.nodes.get(selected.to);
-    if (!nextNode) break;
+    if (!nextNode) {
+      reachedDeadEnd = true;
+      break;
+    }
 
     dist += selected.length;
     visitedEdges.add(selected.id);
     prevNodeId = currNodeId;
     currNodeId = nextNode.id;
     arrivingBearing = selected.bearing;
+    currRoadName = selected.name ?? currRoadName;
+    currHighway = selected.highway;
 
     points.push({
       dist,
@@ -268,7 +289,7 @@ function traceForward(
     });
   }
 
-  return { points, junctions };
+  return { points, junctions, reachedDeadEnd };
 }
 
 function traceBackward(
@@ -312,7 +333,6 @@ function traceBackward(
     );
     if (ins.length === 0) break;
 
-    // Izberi najbolj raven prihodnji segment nazaj.
     let best = ins[0];
     let bestDiff = Number.POSITIVE_INFINITY;
     for (const e of ins) {
@@ -367,9 +387,29 @@ function interpolateEle(points: PathPoint[], targetDist: number): number {
   return lerp(p0.ele, p1.ele, (targetDist - p0.dist) / span);
 }
 
+function interpolateCoordAtDist(points: PathPoint[], targetDist: number): GeoPoint {
+  if (points.length === 0) return { lat: 0, lon: 0 };
+  if (targetDist <= points[0].dist) return { lat: points[0].lat, lon: points[0].lon };
+  const last = points[points.length - 1];
+  if (targetDist >= last.dist) return { lat: last.lat, lon: last.lon };
+
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].dist <= targetDist) lo = mid;
+    else hi = mid;
+  }
+  const p0 = points[lo];
+  const p1 = points[hi];
+  const span = p1.dist - p0.dist;
+  if (span <= 1e-6) return { lat: p0.lat, lon: p0.lon };
+  const t = (targetDist - p0.dist) / span;
+  return { lat: lerp(p0.lat, p1.lat, t), lon: lerp(p0.lon, p1.lon, t) };
+}
+
 /**
- * Izračuna trenutni naklon (%) iz zglajenega 50 m okna vzdolž poti
- * (nikoli iz surove GPS višine coords.altitude).
+ * Trenutni naklon (%) iz zglajenega 50 m okna vzdolž poti (nikoli iz coords.altitude).
  */
 function computeWindowGrade(
   points: PathPoint[],
@@ -385,7 +425,6 @@ function computeWindowGrade(
   const span = d1 - d0;
   if (span < 5) return 0;
 
-  // Vzemi povprečni naklon z rahlim uteženjem vmesnih vzorcev za stabilnost.
   const e0 = interpolateEle(points, d0);
   const e1 = interpolateEle(points, d1);
   return clamp(((e1 - e0) / span) * 100, -25, 28);
@@ -422,52 +461,76 @@ function buildLookaheadProfile(
   return samples;
 }
 
+/**
+ * Poišče DEJANSKI vrh klanca po dvostopenjskem pravilu:
+ * - sledi najvišji točki peakEle na poti naprej,
+ * - vrh potrdi šele, ko za njim sledi:
+ *   a) pravi spust ≥ 25 m pod peakEle, ALI
+ *   b) ≥ 350 m brez preseganja peakEle s povprečnim naklonom < 1,5 %.
+ */
 function findSummitAlongPath(
   forwardPoints: PathPoint[],
   startDist = 0
 ): {
   remainingDist: number;
   remainingGain: number;
+  peakEle: number;
   avgGrade: number;
   isDescent: boolean;
+  reachedEndStillClimbing: boolean;
 } {
   if (forwardPoints.length < 2) {
-    return { remainingDist: 0, remainingGain: 0, avgGrade: 0, isDescent: false };
+    return {
+      remainingDist: 0,
+      remainingGain: 0,
+      peakEle: 0,
+      avgGrade: 0,
+      isDescent: false,
+      reachedEndStillClimbing: false,
+    };
   }
 
+  const maxD = forwardPoints[forwardPoints.length - 1].dist;
   const startEle = interpolateEle(forwardPoints, startDist);
-  const previewDist = Math.min(
-    forwardPoints[forwardPoints.length - 1].dist,
-    startDist + 180
-  );
+  const previewDist = Math.min(maxD, startDist + 220);
   const previewSpan = previewDist - startDist;
   const previewEle = interpolateEle(forwardPoints, previewDist);
   const previewGrade =
     previewSpan > 10 ? ((previewEle - startEle) / previewSpan) * 100 : 0;
 
-  // Sledi maksimumu višine, dokler pot občutno ne pade (konec klanca).
   let peakEle = startEle;
   let peakDist = startDist;
   let startedClimbing = previewGrade >= 1.5;
+  let confirmedSummit = false;
 
-  for (let d = startDist + 20; d <= forwardPoints[forwardPoints.length - 1].dist; d += 20) {
+  for (let d = startDist + 25; d <= maxD; d += 25) {
     const e = interpolateEle(forwardPoints, d);
-    if (e > peakEle + 0.2) {
+    if (e > peakEle + 0.3) {
       peakEle = e;
       peakDist = d;
-      if (peakEle - startEle >= 8) startedClimbing = true;
+      if (peakEle - startEle >= 12) startedClimbing = true;
     }
 
     const drop = peakEle - e;
     const distPastPeak = d - peakDist;
 
-    if (startedClimbing && drop >= 8 && distPastPeak >= 60) {
+    // 1) Pravi spust ≥ 25 m za vrhom -> vrh je potrjen.
+    if (startedClimbing && drop >= SUMMIT_DESCENT_DROP_M) {
+      confirmedSummit = true;
       break;
     }
-    if (startedClimbing && drop >= 4 && distPastPeak >= 140) {
-      break;
+
+    // 2) Vsaj 350 m brez novega maksimuma in naklon ostane < 1,5 % -> vrh na platoju.
+    if (startedClimbing && distPastPeak >= SUMMIT_FLAT_PLATEAU_M) {
+      const avgAfterPeak = ((e - peakEle) / distPastPeak) * 100;
+      if (avgAfterPeak < 1.5) {
+        confirmedSummit = true;
+        break;
+      }
     }
-    if (!startedClimbing && d - startDist >= 220 && e < startEle - 3) {
+
+    // Če sploh še nismo začeli klanca in gre pot očitno navzdol (> 15 m spusta v prvih 400 m).
+    if (!startedClimbing && d - startDist >= 300 && startEle - e >= 12) {
       break;
     }
   }
@@ -477,11 +540,16 @@ function findSummitAlongPath(
   const avgGrade =
     remainingDist > 20 ? (remainingGain / remainingDist) * 100 : previewGrade;
 
+  const reachedEndStillClimbing =
+    startedClimbing && !confirmedSummit && maxD - peakDist < 200;
+
   return {
     remainingDist,
     remainingGain,
+    peakEle,
     avgGrade,
     isDescent: !startedClimbing && previewGrade <= -1.2,
+    reachedEndStillClimbing,
   };
 }
 
@@ -498,10 +566,62 @@ function classifyTurn(signedDeg: number): {
   return { dir: 'left', label: 'Levo' };
 }
 
+function turnTypeFromAngle(signedDeg: number): { type: NavTurnType; label: string } {
+  const abs = Math.abs(signedDeg);
+  if (abs < 20) return { type: 'straight', label: 'Naravnost' };
+  if (signedDeg < 0) {
+    if (abs < 45) return { type: 'slight-left', label: 'Rahlo levo' };
+    if (abs < 105) return { type: 'left', label: 'Zavij levo' };
+    return { type: 'sharp-left', label: 'Ostro levo' };
+  }
+  if (abs < 45) return { type: 'slight-right', label: 'Rahlo desno' };
+  if (abs < 105) return { type: 'right', label: 'Zavij desno' };
+  return { type: 'sharp-right', label: 'Ostro desno' };
+}
+
+function traceBranchCoords(
+  graph: RoadGraph,
+  fromNodeId: string,
+  edge: DirectedEdge,
+  maxDistMeters = 1400
+): GeoPoint[] {
+  const startNode = graph.nodes.get(fromNodeId);
+  const endNode = graph.nodes.get(edge.to);
+  if (!startNode || !endNode) return [];
+
+  const coords: GeoPoint[] = [
+    { lat: startNode.lat, lon: startNode.lon },
+    { lat: endNode.lat, lon: endNode.lon },
+  ];
+
+  let dist = edge.length;
+  let currId = endNode.id;
+  let prevId = fromNodeId;
+  let currBearing = edge.bearing;
+  const seen = new Set<string>([edge.id]);
+
+  while (dist < maxDistMeters) {
+    const opts = getForwardOptions(graph, currId, prevId, currBearing).filter(
+      (e) => !seen.has(e.id)
+    );
+    if (opts.length === 0) break;
+    const nextEdge = pickDefaultEdge(opts, currBearing, edge.name, edge.highway);
+    const nextNode = graph.nodes.get(nextEdge.to);
+    if (!nextNode) break;
+    coords.push({ lat: nextNode.lat, lon: nextNode.lon });
+    dist += nextEdge.length;
+    seen.add(nextEdge.id);
+    prevId = currId;
+    currId = nextNode.id;
+    currBearing = nextEdge.bearing;
+  }
+
+  return coords;
+}
+
 function summarizeBranchOption(
   graph: RoadGraph,
   fromNodeId: string,
-  _prevNodeId: string,
   arrivingBearing: number,
   edge: DirectedEdge,
   isSelected: boolean
@@ -511,7 +631,6 @@ function summarizeBranchOption(
   const turnAngle = signedTurnDeg(arrivingBearing, edge.bearing);
   const { dir, label } = classifyTurn(turnAngle);
 
-  // Sledi veji naprej do 6 km za natančno oceno (ali gre v spust ali na vrh).
   const branchPoints: PathPoint[] = [
     { dist: 0, ele: startNode.ele, lat: startNode.lat, lon: startNode.lon },
     { dist: edge.length, ele: endNode.ele, lat: endNode.lat, lon: endNode.lon },
@@ -523,11 +642,11 @@ function summarizeBranchOption(
   let currBearing = edge.bearing;
   const seen = new Set<string>([edge.id]);
 
-  while (currDist < 6000) {
+  while (currDist < 8000) {
     const nextOpts = getForwardOptions(graph, currNodeId, currPrevId, currBearing)
       .filter((e) => !seen.has(e.id));
     if (nextOpts.length === 0) break;
-    const nextEdge = pickDefaultEdge(nextOpts, currBearing);
+    const nextEdge = pickDefaultEdge(nextOpts, currBearing, edge.name, edge.highway);
     const nextNode = graph.nodes.get(nextEdge.to);
     if (!nextNode) break;
     currDist += nextEdge.length;
@@ -543,7 +662,6 @@ function summarizeBranchOption(
     currBearing = nextEdge.bearing;
   }
 
-  // Izračunaj začetni naklon te veje (prvih ~220 m).
   const sampleDist = Math.min(220, currDist);
   const sampleEle = interpolateEle(branchPoints, sampleDist);
   const previewGradePct =
@@ -580,83 +698,6 @@ function summarizeBranchOption(
     remainingGainMeters: summit.remainingGain,
     summary,
   };
-}
-
-function turnTypeFromAngle(signedDeg: number): { type: NavTurnType; label: string } {
-  const abs = Math.abs(signedDeg);
-  if (abs < 20) return { type: 'straight', label: 'Naravnost' };
-  if (signedDeg < 0) {
-    if (abs < 45) return { type: 'slight-left', label: 'Rahlo levo' };
-    if (abs < 105) return { type: 'left', label: 'Zavij levo' };
-    return { type: 'sharp-left', label: 'Ostro levo' };
-  }
-  if (abs < 45) return { type: 'slight-right', label: 'Rahlo desno' };
-  if (abs < 105) return { type: 'right', label: 'Zavij desno' };
-  return { type: 'sharp-right', label: 'Ostro desno' };
-}
-
-function interpolateCoordAtDist(points: PathPoint[], targetDist: number): GeoPoint {
-  if (points.length === 0) return { lat: 0, lon: 0 };
-  if (targetDist <= points[0].dist) return { lat: points[0].lat, lon: points[0].lon };
-  const last = points[points.length - 1];
-  if (targetDist >= last.dist) return { lat: last.lat, lon: last.lon };
-
-  let lo = 0;
-  let hi = points.length - 1;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >> 1;
-    if (points[mid].dist <= targetDist) lo = mid;
-    else hi = mid;
-  }
-  const p0 = points[lo];
-  const p1 = points[hi];
-  const span = p1.dist - p0.dist;
-  if (span <= 1e-6) return { lat: p0.lat, lon: p0.lon };
-  const t = (targetDist - p0.dist) / span;
-  return { lat: lerp(p0.lat, p1.lat, t), lon: lerp(p0.lon, p1.lon, t) };
-}
-
-function traceBranchCoords(
-  graph: RoadGraph,
-  fromNodeId: string,
-  prevNodeId: string,
-  edge: DirectedEdge,
-  maxDistMeters = 1400
-): GeoPoint[] {
-  const startNode = graph.nodes.get(fromNodeId);
-  const endNode = graph.nodes.get(edge.to);
-  if (!startNode || !endNode) return [];
-
-  const coords: GeoPoint[] = [
-    { lat: startNode.lat, lon: startNode.lon },
-    { lat: endNode.lat, lon: endNode.lon },
-  ];
-
-  let dist = edge.length;
-  let currId = endNode.id;
-  let prevId = prevNodeId;
-  let currBearing = edge.bearing;
-  const seen = new Set<string>([edge.id]);
-
-  // Izogibaj se takojšnjemu U-zavoju nazaj proti glavnemu vozlišču
-  prevId = fromNodeId;
-  while (dist < maxDistMeters) {
-    const opts = getForwardOptions(graph, currId, prevId, currBearing).filter(
-      (e) => !seen.has(e.id)
-    );
-    if (opts.length === 0) break;
-    const nextEdge = pickDefaultEdge(opts, currBearing);
-    const nextNode = graph.nodes.get(nextEdge.to);
-    if (!nextNode) break;
-    coords.push({ lat: nextNode.lat, lon: nextNode.lon });
-    dist += nextEdge.length;
-    seen.add(nextEdge.id);
-    prevId = currId;
-    currId = nextNode.id;
-    currBearing = nextEdge.bearing;
-  }
-
-  return coords;
 }
 
 function detectNextTurnAlongPath(
@@ -698,18 +739,90 @@ function detectNextTurnAlongPath(
   };
 }
 
+/**
+ * Če imamo zaklenjen vrh (Summit Lock), preveri ali je ta še vedno na poti naprej.
+ * S tem zagotovimo strogo odštevanje proti 0 brez poskokov navzgor zaradi šuma GPS.
+ */
+function resolveLockedSummit(
+  forwardPoints: PathPoint[],
+  currentEle: number,
+  fresh: ReturnType<typeof findSummitAlongPath>,
+  lockRef: { current: SummitLockState | null }
+): {
+  remainingDist: number;
+  remainingGain: number;
+  summitPoint: GeoPoint | null;
+} {
+  const lock = lockRef.current;
+
+  if (lock) {
+    // Poišči zaklenjeni vrh na trenutni sledi naprej (znotraj 120 m bočnega odstopanja).
+    let bestD = Infinity;
+    let matchedDist = -1;
+    for (const pt of forwardPoints) {
+      const m = haversineMeters(pt, lock);
+      if (m < bestD) {
+        bestD = m;
+        matchedDist = pt.dist;
+      }
+    }
+
+    if (bestD <= 120 && matchedDist >= 15) {
+      // Če smo še vedno na poti proti zaklenjenemu vrhu, ga ohrani (razen če je sveže zaznan vrh bistveno višji, npr. po nalaganju nove ploščice!).
+      const freshMuchHigher =
+        fresh.remainingGain > lock.ele - currentEle + 35 &&
+        fresh.remainingDist > matchedDist + 250;
+
+      if (!freshMuchHigher) {
+        lock.lastDistMeters = matchedDist;
+        return {
+          remainingDist: matchedDist,
+          remainingGain: Math.max(0, lock.ele - currentEle),
+          summitPoint: { lat: lock.lat, lon: lock.lon },
+        };
+      }
+    }
+    // Vrh dosežen ali pa je kolesar zavil na drugo cesto -> odkleni.
+    lockRef.current = null;
+  }
+
+  // Če smo na pravem vzponu (vsaj 25 m višincev in ≥ 120 m do vrha), zakleni nov vrh.
+  if (!fresh.isDescent && fresh.remainingGain >= 25 && fresh.remainingDist >= 120) {
+    const coord = interpolateCoordAtDist(forwardPoints, fresh.remainingDist);
+    lockRef.current = {
+      lat: coord.lat,
+      lon: coord.lon,
+      ele: fresh.peakEle,
+      lastDistMeters: fresh.remainingDist,
+    };
+    return {
+      remainingDist: fresh.remainingDist,
+      remainingGain: fresh.remainingGain,
+      summitPoint: coord,
+    };
+  }
+
+  const fallbackCoord =
+    fresh.remainingDist >= 40 && fresh.remainingGain >= 15
+      ? interpolateCoordAtDist(forwardPoints, fresh.remainingDist)
+      : null;
+
+  return {
+    remainingDist: fresh.isDescent && fresh.remainingGain < 15 ? 0 : fresh.remainingDist,
+    remainingGain: fresh.isDescent && fresh.remainingGain < 15 ? 0 : fresh.remainingGain,
+    summitPoint: fallbackCoord,
+  };
+}
+
 export function evaluateGraphPosition(
   graph: RoadGraph,
-  mode: Extract<DataMode, 'test' | 'local'>,
   params: {
     lat: number;
     lon: number;
     headingDeg: number | null;
     speedKmh: number;
-    preferredTurns: Map<string, string>;
     preferredEdgeId?: string;
-    progressDistMeters?: number;
-    totalRouteDistMeters?: number;
+    summitLockRef: { current: SummitLockState | null };
   }
 ): ClimbSnapshot | null {
   const match = matchPositionToGraph(
@@ -725,13 +838,7 @@ export function evaluateGraphPosition(
   if (!edge) return null;
 
   const backward = traceBackward(graph, edge, match.t, 150);
-  const forward = traceForward(
-    graph,
-    edge,
-    match.t,
-    MAX_SUMMIT_SCAN_METERS,
-    params.preferredTurns
-  );
+  const forward = traceForward(graph, edge, match.t, MAX_SUMMIT_SCAN_METERS);
 
   const combined: PathPoint[] = [
     ...backward.slice(0, -1),
@@ -740,16 +847,22 @@ export function evaluateGraphPosition(
 
   const currentGradePct = computeWindowGrade(combined, 0, CURRENT_GRADE_WINDOW);
   const profile = buildLookaheadProfile(combined, LOOKAHEAD_METERS);
-  const summit = findSummitAlongPath(forward.points, 0);
+  const freshSummit = findSummitAlongPath(forward.points, 0);
+  const locked = resolveLockedSummit(
+    forward.points,
+    match.ele,
+    freshSummit,
+    params.summitLockRef
+  );
 
   let status: ClimbSnapshot['status'] = 'flat';
-  if (currentGradePct >= 2.0 || (summit.remainingGain >= 20 && currentGradePct > -0.5)) {
+  if (currentGradePct >= 2.0 || (locked.remainingGain >= 20 && currentGradePct > -0.5)) {
     status = 'climb';
   } else if (currentGradePct <= -1.8) {
     status = 'descent';
   }
 
-  // Prihajajoči odcep znotraj 1,5 km + izris alternativnih vej na zemljevidu.
+  // Prihajajoči odcepi znotraj 1,5 km + izris alternativnih vej.
   let upcomingJunction: UpcomingJunction | null = null;
   const junctionMarkers: JunctionMarker[] = [];
   const branchOverlays: BranchOverlay[] = [];
@@ -761,24 +874,16 @@ export function evaluateGraphPosition(
     const mainOpt = summarizeBranchOption(
       graph,
       j.nodeId,
-      j.prevNodeId,
       j.arrivingBearing,
       j.selectedEdge,
       true
     );
     const altOpts = j.otherEdges.map((alt) =>
-      summarizeBranchOption(
-        graph,
-        j.nodeId,
-        j.prevNodeId,
-        j.arrivingBearing,
-        alt,
-        false
-      )
+      summarizeBranchOption(graph, j.nodeId, j.arrivingBearing, alt, false)
     );
 
     for (let i = 0; i < j.otherEdges.length; i++) {
-      const coords = traceBranchCoords(graph, j.nodeId, j.prevNodeId, j.otherEdges[i], 1300);
+      const coords = traceBranchCoords(graph, j.nodeId, j.otherEdges[i], 1300);
       if (coords.length >= 2) {
         branchOverlays.push({
           coords,
@@ -821,19 +926,18 @@ export function evaluateGraphPosition(
     }
   }
 
-  // Izdelaj aktivno barvno sled poti za zemljevid (od -120 m do +2600 m).
+  // Izriši CELOTNO barvno linijo do DEJANSKEGA vrha klanca (ne odrezano pri 2,6 km!).
+  const overlayLimit = Math.min(
+    MAX_SUMMIT_SCAN_METERS,
+    Math.max(2200, locked.remainingDist + 200)
+  );
   const routeOverlay: RouteOverlayPoint[] = combined
-    .filter((p) => p.dist >= -120 && p.dist <= 2600)
+    .filter((p) => p.dist >= -120 && p.dist <= overlayLimit)
     .map((p) => ({
       lat: p.lat,
       lon: p.lon,
       gradePct: computeWindowGrade(combined, p.dist, CURRENT_GRADE_WINDOW),
     }));
-
-  const summitPoint: GeoPoint | null =
-    summit.remainingDist >= 60 && summit.remainingGain >= 20
-      ? interpolateCoordAtDist(forward.points, summit.remainingDist)
-      : null;
 
   // Navigacijski napotek (naslednji zavoj / odcep / vrh).
   let nextTurn: NavInstruction | null = null;
@@ -848,23 +952,30 @@ export function evaluateGraphPosition(
       type: tType,
       distanceMeters: upcomingJunction.distanceMeters,
       title: m.label,
-      subtitle: alt ? (alt.isDescent ? `${alt.label} (${formatSlNumber(alt.previewGradePct, 1)} %)` : alt.label) : m.summary,
+      subtitle: alt
+        ? alt.isDescent
+          ? `${alt.label} (${formatSlNumber(alt.previewGradePct, 1)} %)`
+          : alt.label
+        : m.summary,
       isDescentExit: m.isDescent,
       isJunction: true,
     };
   } else {
     nextTurn = detectNextTurnAlongPath(forward.points, 0, LOOKAHEAD_METERS, 42);
-    if (!nextTurn && summit.remainingDist > 20 && summit.remainingGain >= 20) {
+    if (!nextTurn && locked.remainingDist > 20 && locked.remainingGain >= 20) {
       nextTurn = {
         type: 'summit',
-        distanceMeters: summit.remainingDist,
+        distanceMeters: locked.remainingDist,
         title: 'Vrh klanca',
-        subtitle: `+${Math.round(summit.remainingGain)} m preostalo`,
+        subtitle: `+${Math.round(locked.remainingGain)} m preostalo`,
       };
     } else if (!nextTurn) {
       nextTurn = {
         type: 'straight',
-        distanceMeters: Math.min(LOOKAHEAD_METERS, forward.points[forward.points.length - 1]?.dist ?? 0),
+        distanceMeters: Math.min(
+          LOOKAHEAD_METERS,
+          forward.points[forward.points.length - 1]?.dist ?? 0
+        ),
         title: 'Sledi poti',
         subtitle: edge.name || graph.name,
       };
@@ -872,7 +983,7 @@ export function evaluateGraphPosition(
   }
 
   return {
-    mode,
+    mode: 'local',
     status,
     lat: match.lat,
     lon: match.lon,
@@ -880,23 +991,25 @@ export function evaluateGraphPosition(
     headingDeg: match.headingDeg,
     speedKmh: params.speedKmh,
     currentGradePct,
-    remainingDistMeters: status === 'descent' && summit.remainingGain < 15 ? 0 : summit.remainingDist,
-    remainingGainMeters: status === 'descent' && summit.remainingGain < 15 ? 0 : summit.remainingGain,
+    remainingDistMeters: locked.remainingDist,
+    remainingGainMeters: locked.remainingGain,
     profile,
     junctionMarkers,
     upcomingJunction,
     nextTurn,
     routeOverlay,
     branchOverlays,
-    summitPoint,
+    summitPoint: locked.summitPoint,
+    reachedBoundaryWhileClimbing:
+      freshSummit.reachedEndStillClimbing && forward.reachedDeadEnd,
     activeClimbIndex: 0,
     totalClimbs: 0,
-    climbName: edge.name || graph.name,
-    progressDistMeters: params.progressDistMeters ?? 0,
-    totalRouteDistMeters: params.totalRouteDistMeters ?? 0,
+    climbName: edge.name || 'Prosta vožnja',
+    progressDistMeters: 0,
+    totalRouteDistMeters: locked.remainingDist,
     matchedEdgeId: edge.id,
     lateralDistMeters: match.lateralDistMeters,
-    offRoute: match.lateralDistMeters > 80,
+    offRoute: match.lateralDistMeters > 85,
   };
 }
 
@@ -926,7 +1039,6 @@ export function evaluateGpxPosition(
   const d = clamp(distanceMeters, 0, route.totalDist);
   const pts = route.points;
 
-  // Binarno iskanje trenutne pozicije vzdolž GPX rute.
   let lo = 0;
   let hi = pts.length - 1;
   while (lo + 1 < hi) {
@@ -969,7 +1081,6 @@ export function evaluateGpxPosition(
 
   const currentGradePct = gradeAtRoute(d);
 
-  // Višinski profil za naslednjih 1,5 km.
   const limit = Math.min(LOOKAHEAD_METERS, route.totalDist - d);
   const profile: ProfileSample[] = [];
   for (let offset = 0; offset <= limit; offset += PROFILE_STEP_METERS) {
@@ -987,7 +1098,6 @@ export function evaluateGpxPosition(
     });
   }
 
-  // Preveri, ali smo na zaznanem klancu.
   const activeClimb = route.climbs.find(
     (c) => d >= c.startDist - 30 && d <= c.endDist + 20
   );
@@ -1014,11 +1124,16 @@ export function evaluateGpxPosition(
     }
   }
 
-  // Pripravi GPX barvno sled za zemljevid (od -120 m do +2600 m).
+  // Izriši celoten aktivni klanec do DEJANSKEGA vrha (ali vsaj 4 km poti naprej)!
+  const overlayForward = Math.max(
+    4000,
+    activeClimb ? remainingDistMeters + 250 : 4000
+  );
   const routeOverlay: RouteOverlayPoint[] = [];
   const ovStart = Math.max(0, d - 120);
-  const ovEnd = Math.min(route.totalDist, d + 2600);
-  for (let od = ovStart; od <= ovEnd; od += 35) {
+  const ovEnd = Math.min(route.totalDist, d + overlayForward);
+  const ovStep = overlayForward > 10000 ? 60 : 35;
+  for (let od = ovStart; od <= ovEnd; od += ovStep) {
     let l = 0;
     let r = pts.length - 1;
     while (l + 1 < r) {
@@ -1037,7 +1152,7 @@ export function evaluateGpxPosition(
     });
   }
 
-  // Najprej uporabi eksplicitne navigacijske korake iz A → B usmerjevalnika (če obstajajo).
+  // Navigacijski koraki (OSRM koraki ali geometrijska detekcija).
   let nextTurn: NavInstruction | null = null;
   if (route.turnSteps && route.turnSteps.length > 0) {
     const nextStep = route.turnSteps.find((st) => st.distMeters > d + 12);
@@ -1052,7 +1167,6 @@ export function evaluateGpxPosition(
     }
   }
 
-  // Rezervno: samodejna geometrijska detekcija naslednjega zavoja na GPX ruti.
   if (!nextTurn) {
     const gpxForwardPts: PathPoint[] = pts
       .filter((p) => p.dist >= d && p.dist <= d + LOOKAHEAD_METERS + 100)
@@ -1062,12 +1176,7 @@ export function evaluateGpxPosition(
         lat: p.lat,
         lon: p.lon,
       }));
-    nextTurn = detectNextTurnAlongPath(
-      gpxForwardPts,
-      0,
-      LOOKAHEAD_METERS,
-      36
-    );
+    nextTurn = detectNextTurnAlongPath(gpxForwardPts, 0, LOOKAHEAD_METERS, 36);
   }
 
   let summitPoint: GeoPoint | null = null;
@@ -1095,7 +1204,7 @@ export function evaluateGpxPosition(
       nextTurn = {
         type: 'straight',
         distanceMeters: Math.max(0, route.totalDist - d),
-        title: 'Sledi GPX poti',
+        title: 'Sledi poti',
         subtitle: route.name,
       };
     }

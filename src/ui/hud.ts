@@ -1,14 +1,15 @@
 import type {
   ActivePanel,
   ClimbSnapshot,
-  DataMode,
+  GeoPoint,
   GpxRoute,
   HeartRateState,
-  InputSource,
+  MapBaseStyle,
   MapLayout,
   NavInstruction,
   NavTurnType,
   RoadGraph,
+  TileCacheStats,
 } from '../types';
 import {
   formatDistanceKm,
@@ -22,9 +23,6 @@ import { MapView } from './mapView';
 
 export interface HudCallbacks {
   onTabSelect: (panel: ActivePanel) => void;
-  onBranchSelect: (nodeId: string, edgeId: string) => void;
-  onQuickTogglePlay: () => void;
-  onQuickNextClimb: () => void;
   onCycleMapLayout: () => void;
   onToggleHeadingUp: () => void;
 }
@@ -65,7 +63,7 @@ export class HudView {
 
   private els: {
     shell: HTMLElement;
-    sourcePill: HTMLElement;
+    gpsPill: HTMLElement;
     modePill: HTMLElement;
     offRoutePill: HTMLElement;
     mapCycleBtn: HTMLButtonElement;
@@ -75,29 +73,26 @@ export class HudView {
     navDist: HTMLElement;
     navTitle: HTMLElement;
     navSub: HTMLElement;
-    mapSection: HTMLElement;
     mapHeadingBtn: HTMLButtonElement;
+    recenterBtn: HTMLButtonElement;
     speedVal: HTMLElement;
     hrVal: HTMLElement;
     hrDot: HTMLElement;
     hrZoneLabel: HTMLElement;
     hrZoneFill: HTMLElement;
-    hrSimTag: HTMLElement;
+    hrBleTag: HTMLElement;
     heroGlow: HTMLElement;
     heroStatus: HTMLElement;
     gradeVal: HTMLElement;
     remDistVal: HTMLElement;
     remGainVal: HTMLElement;
     contextCard: HTMLElement;
-    quickSimBar: HTMLElement;
-    quickPlayBtn: HTMLButtonElement;
-    quickSimMeta: HTMLElement;
     drawerBackdrop: HTMLElement;
     drawer: HTMLElement;
     tabBtns: NodeListOf<HTMLButtonElement>;
   };
 
-  private lastJunctionKey = '';
+  private lastContextKey = '';
   private lastNavKey = '';
 
   constructor(root: HTMLElement, callbacks: HudCallbacks) {
@@ -105,10 +100,10 @@ export class HudView {
     this.callbacks = callbacks;
 
     this.root.innerHTML = `
-      <div class="app-shell map-off" id="app-shell">
-        <!-- Zemljevid (pozicioniranje ureja CSS glede na map-off / map-top / map-split / map-full) -->
+      <div class="app-shell map-split" id="app-shell">
         <section class="map-section" id="map-section" aria-label="Zemljevid poti">
           <canvas id="map-canvas" class="map-canvas"></canvas>
+          <button class="recenter-btn" id="map-recenter-btn" type="button" hidden>◎ Nazaj name</button>
           <div class="map-controls">
             <button class="map-ctrl-btn" id="map-zoom-in" type="button" aria-label="Približaj">+</button>
             <button class="map-ctrl-btn" id="map-zoom-out" type="button" aria-label="Oddalji">−</button>
@@ -116,23 +111,21 @@ export class HudView {
           </div>
         </section>
 
-        <!-- Zgornja status vrstica -->
         <div class="status-strip">
           <div class="status-pills">
-            <span class="pill mode-sim" id="pill-source"><span class="pill-dot"></span><span>SIM</span></span>
-            <span class="pill" id="pill-mode">TESTNI KLANEC</span>
+            <span class="pill mode-gps" id="pill-gps"><span class="pill-dot"></span><span>IŠČEM GPS</span></span>
+            <span class="pill" id="pill-mode">PROSTA VOŽNJA</span>
             <span class="pill warn" id="pill-offroute" hidden>IZVEN TRASE</span>
           </div>
           <div class="status-right">
-            <button class="map-cycle-btn" id="map-cycle-btn" type="button" title="Preklopi postavitev zemljevida">
+            <button class="map-cycle-btn active" id="map-cycle-btn" type="button" title="Preklopi postavitev zemljevida">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>
-              <span id="map-cycle-label">Brez</span>
+              <span id="map-cycle-label">Večji</span>
             </button>
             <span class="wake-indicator" id="wake-indicator" title="Wake Lock">☀ BUDEN</span>
           </div>
         </div>
 
-        <!-- Navigacijska kartica (naslednji zavoj + razdalja) -->
         <div class="nav-banner" id="nav-banner" hidden>
           <div class="nav-arrow" id="nav-arrow"></div>
           <div class="nav-text">
@@ -144,7 +137,6 @@ export class HudView {
           </div>
         </div>
 
-        <!-- Podatkovni panel (v map-full lebdi spodaj kot prosojna OLED kartica) -->
         <div class="hud-data-stack" id="hud-data-stack">
           <header class="top-metrics">
             <div class="metric-block">
@@ -158,8 +150,8 @@ export class HudView {
             <div class="metric-block right">
               <div class="metric-label-row">
                 <span class="hr-dot" id="hr-dot"></span>
-                <span id="hr-zone-label">Z2 Aerobno</span>
-                <span class="hr-sim-tag" id="hr-sim-tag">SIM</span>
+                <span id="hr-zone-label">Brez HR</span>
+                <span class="hr-sim-tag" id="hr-ble-tag"></span>
               </div>
               <div class="metric-value-row">
                 <span class="metric-big tabular" id="val-hr">--</span>
@@ -215,12 +207,6 @@ export class HudView {
           </section>
 
           <section class="context-card" id="context-card"></section>
-
-          <div class="quick-sim-bar" id="quick-sim-bar">
-            <button class="quick-sim-btn primary" id="quick-play-btn" type="button">▶ Predvajaj</button>
-            <span class="quick-sim-meta tabular" id="quick-sim-meta">0,00 / 0,00 km</span>
-            <button class="quick-sim-btn" id="quick-next-climb-btn" type="button">⏭ Klanec</button>
-          </div>
         </div>
 
         <nav class="toolbar" aria-label="Glavna orodna vrstica">
@@ -240,9 +226,9 @@ export class HudView {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>Okolica</span>
           </button>
-          <button class="tab-btn" data-panel="sim" type="button">
+          <button class="tab-btn" data-panel="settings" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
-            <span>Sim</span>
+            <span>Nastavitve</span>
           </button>
         </nav>
 
@@ -255,12 +241,15 @@ export class HudView {
     const eleCanvas = this.root.querySelector<HTMLCanvasElement>('#elevation-canvas')!;
     this.chart = new ElevationChart(eleCanvas);
 
+    const recenterBtn = this.root.querySelector<HTMLButtonElement>('#map-recenter-btn')!;
     const mapCanvas = this.root.querySelector<HTMLCanvasElement>('#map-canvas')!;
-    this.mapView = new MapView(mapCanvas);
+    this.mapView = new MapView(mapCanvas, (isFreePan) => {
+      recenterBtn.hidden = !isFreePan;
+    });
 
     this.els = {
       shell: this.root.querySelector('#app-shell')!,
-      sourcePill: this.root.querySelector('#pill-source')!,
+      gpsPill: this.root.querySelector('#pill-gps')!,
       modePill: this.root.querySelector('#pill-mode')!,
       offRoutePill: this.root.querySelector('#pill-offroute')!,
       mapCycleBtn: this.root.querySelector('#map-cycle-btn')!,
@@ -270,23 +259,20 @@ export class HudView {
       navDist: this.root.querySelector('#nav-dist')!,
       navTitle: this.root.querySelector('#nav-title')!,
       navSub: this.root.querySelector('#nav-sub')!,
-      mapSection: this.root.querySelector('#map-section')!,
       mapHeadingBtn: this.root.querySelector('#map-heading-btn')!,
+      recenterBtn,
       speedVal: this.root.querySelector('#val-speed')!,
       hrVal: this.root.querySelector('#val-hr')!,
       hrDot: this.root.querySelector('#hr-dot')!,
       hrZoneLabel: this.root.querySelector('#hr-zone-label')!,
       hrZoneFill: this.root.querySelector('#hr-zone-fill')!,
-      hrSimTag: this.root.querySelector('#hr-sim-tag')!,
+      hrBleTag: this.root.querySelector('#hr-ble-tag')!,
       heroGlow: this.root.querySelector('#hero-glow')!,
       heroStatus: this.root.querySelector('#hero-status')!,
       gradeVal: this.root.querySelector('#val-grade')!,
       remDistVal: this.root.querySelector('#val-rem-dist')!,
       remGainVal: this.root.querySelector('#val-rem-gain')!,
       contextCard: this.root.querySelector('#context-card')!,
-      quickSimBar: this.root.querySelector('#quick-sim-bar')!,
-      quickPlayBtn: this.root.querySelector('#quick-play-btn')!,
-      quickSimMeta: this.root.querySelector('#quick-sim-meta')!,
       drawerBackdrop: this.root.querySelector('#drawer-backdrop')!,
       drawer: this.root.querySelector('#drawer')!,
       tabBtns: this.root.querySelectorAll('.tab-btn'),
@@ -303,18 +289,12 @@ export class HudView {
       this.callbacks.onTabSelect('ride');
     });
 
-    this.els.quickPlayBtn.addEventListener('click', () => {
-      this.callbacks.onQuickTogglePlay();
-    });
-
-    this.root
-      .querySelector<HTMLButtonElement>('#quick-next-climb-btn')
-      ?.addEventListener('click', () => {
-        this.callbacks.onQuickNextClimb();
-      });
-
     this.els.mapCycleBtn.addEventListener('click', () => {
       this.callbacks.onCycleMapLayout();
+    });
+
+    this.els.recenterBtn.addEventListener('click', () => {
+      this.mapView.recenterNow();
     });
 
     this.root
@@ -332,18 +312,27 @@ export class HudView {
     return this.els.drawer;
   }
 
+  setFallbackCenter(pt: GeoPoint): void {
+    this.mapView.setFallbackCenter(pt);
+  }
+
   setMapLayout(layout: MapLayout): void {
     this.els.shell.classList.remove('map-off', 'map-top', 'map-split', 'map-full');
     this.els.shell.classList.add(`map-${layout}`);
-    this.mapView.setAnchorYRatio(layout === 'full' ? 0.50 : 0.68);
+    this.mapView.setAnchorYRatio(layout === 'full' ? 0.5 : 0.68);
     const label = this.root.querySelector('#map-cycle-label');
     if (label) label.textContent = MAP_LAYOUT_LABELS[layout];
     this.els.mapCycleBtn.classList.toggle('active', layout !== 'off');
   }
 
-  setMapOptions(headingUp: boolean, tilesEnabled: boolean): void {
+  setMapOptions(
+    headingUp: boolean,
+    tilesEnabled: boolean,
+    baseStyle: MapBaseStyle
+  ): void {
     this.mapView.setHeadingUp(headingUp);
     this.mapView.setTilesEnabled(tilesEnabled);
+    this.mapView.setBaseStyle(baseStyle);
     this.els.mapHeadingBtn.textContent = headingUp ? '▲' : 'N';
     this.els.mapHeadingBtn.title = headingUp
       ? 'Smer vožnje (klikni za Sever zgoraj)'
@@ -377,37 +366,43 @@ export class HudView {
     window.clearTimeout((toast as unknown as { _t?: number })._t);
     (toast as unknown as { _t?: number })._t = window.setTimeout(() => {
       toast.classList.remove('show');
-    }, 2200);
+    }, 2400);
   }
 
   update(
     snap: ClimbSnapshot | null,
     hr: HeartRateState,
     opts: {
-      mode: DataMode;
-      inputSource: InputSource;
-      isPlaying: boolean;
-      simMultiplier: number;
+      hasGpsFix: boolean;
+      gpsAccuracyMeters: number;
       routeLabel: string;
       maxHr: number;
       mapLayout: MapLayout;
       navEnabled: boolean;
       activeGraph: RoadGraph | null;
       activeGpx: GpxRoute | null;
+      tileStats: TileCacheStats;
     }
   ): void {
-    // Status oznake
-    this.els.sourcePill.className = `pill ${opts.inputSource === 'sim' ? 'mode-sim' : 'mode-gps'}`;
-    this.els.sourcePill.innerHTML = `<span class="pill-dot"></span><span>${
-      opts.inputSource === 'sim' ? `SIM ${opts.simMultiplier}×` : 'GPS'
-    }</span>`;
-    this.els.modePill.textContent = opts.routeLabel.toUpperCase();
-    this.els.offRoutePill.hidden = !(snap?.offRoute && opts.inputSource === 'gps');
+    // GPS status oznaka
+    if (opts.hasGpsFix) {
+      this.els.gpsPill.className = 'pill mode-gps';
+      const acc =
+        opts.gpsAccuracyMeters > 0 ? ` ±${Math.round(opts.gpsAccuracyMeters)}m` : '';
+      this.els.gpsPill.innerHTML = `<span class="pill-dot"></span><span>GPS${acc}</span>`;
+    } else {
+      this.els.gpsPill.className = 'pill warn';
+      this.els.gpsPill.innerHTML = `<span class="pill-dot"></span><span>IŠČEM GPS</span>`;
+    }
 
-    // Navigacijska pasica (naslednji zavoj + razdalja)
+    const streamingTag = opts.tileStats.loadingTileKey ? ' · ⟳' : '';
+    this.els.modePill.textContent = `${opts.routeLabel.toUpperCase()}${streamingTag}`;
+    this.els.offRoutePill.hidden = !(snap?.offRoute && opts.hasGpsFix);
+
+    // Navigacijska pasica
     this.renderNavBanner(snap?.nextTurn ?? null, opts.navEnabled);
 
-    // Zemljevid (posodobi samo ko je viden)
+    // Zemljevid
     if (opts.mapLayout !== 'off') {
       this.mapView.update(snap, opts.activeGraph, opts.activeGpx);
     }
@@ -415,14 +410,16 @@ export class HudView {
     // Hitrost
     this.els.speedVal.textContent = formatSlNumber(snap?.speedKmh ?? 0, 1);
 
-    // Srčni utrip
+    // Srčni utrip (samo realen BLE pas)
     this.els.hrVal.textContent = hr.bpm > 0 ? String(hr.bpm) : '--';
     this.els.hrDot.style.backgroundColor = hr.zoneColor;
     this.els.hrZoneLabel.textContent = hr.bpm > 0 ? hr.zoneLabel : 'Brez HR';
     this.els.hrZoneLabel.style.color = hr.bpm > 0 ? hr.zoneColor : '#9ca3af';
-    this.els.hrSimTag.textContent = hr.connected ? 'BLE' : hr.simulated ? 'SIM' : '';
+    this.els.hrBleTag.textContent = hr.connected ? 'BLE' : '';
     const hrPct =
-      hr.bpm > 0 ? Math.min(100, Math.max(8, ((hr.bpm - 70) / (opts.maxHr - 70)) * 100)) : 0;
+      hr.bpm > 0
+        ? Math.min(100, Math.max(8, ((hr.bpm - 70) / (opts.maxHr - 70)) * 100))
+        : 0;
     this.els.hrZoneFill.style.width = `${hrPct}%`;
     this.els.hrZoneFill.style.backgroundColor = hr.zoneColor;
 
@@ -449,15 +446,7 @@ export class HudView {
     this.chart.render(snap?.profile ?? [], snap?.junctionMarkers ?? []);
 
     // Kontekstna spodnja kartica
-    this.renderContextCard(snap, opts.inputSource);
-
-    // Hitra simulacijska vrstica na zaslonu Vožnja
-    this.els.quickSimBar.classList.toggle('hidden', opts.inputSource !== 'sim');
-    this.els.quickPlayBtn.textContent = opts.isPlaying ? '⏸ Pavza' : '▶ Predvajaj';
-    this.els.quickPlayBtn.classList.toggle('playing', opts.isPlaying);
-    this.els.quickSimMeta.textContent = `${formatDistanceKm(
-      snap?.progressDistMeters ?? 0
-    )} / ${formatDistanceKm(snap?.totalRouteDistMeters ?? 0)} km`;
+    this.renderContextCard(snap, opts.hasGpsFix, opts.tileStats);
   }
 
   private renderNavBanner(nav: NavInstruction | null, enabled: boolean): void {
@@ -485,24 +474,42 @@ export class HudView {
     this.els.navSub.hidden = !nav.subtitle;
   }
 
-  private renderContextCard(snap: ClimbSnapshot | null, source: InputSource): void {
+  private renderContextCard(
+    snap: ClimbSnapshot | null,
+    hasGpsFix: boolean,
+    tileStats: TileCacheStats
+  ): void {
     const card = this.els.contextCard;
     if (!snap) {
-      if (this.lastJunctionKey !== 'empty') {
-        this.lastJunctionKey = 'empty';
+      const msg = hasGpsFix
+        ? tileStats.loadingTileKey
+          ? 'Prenašam ceste in višine okoli tvoje lokacije…'
+          : 'Čakam na cestno mrežo v bližini…'
+        : 'Iščem GPS signal · zemljevid lahko prosto premikaš s prsti.';
+      const key = `wait:${msg}`;
+      if (this.lastContextKey !== key) {
+        this.lastContextKey = key;
         card.className = 'context-card';
-        card.innerHTML = `<div class="context-main-text">Pripravljeno na vožnjo</div><div class="context-sub-text">Zaženite simulator ali vklopite GPS sledenje.</div>`;
+        card.innerHTML = `
+          <div class="context-top">
+            <div>
+              <div class="context-main-text">${hasGpsFix ? 'Pripravljam okolico' : 'Čakam na GPS signal'}</div>
+              <div class="context-sub-text">${msg}</div>
+            </div>
+            <span class="context-badge tabular">${tileStats.roadTileCount} ploščic</span>
+          </div>
+        `;
       }
       return;
     }
 
-    // Načini A in C: pametni odcep
-    if ((snap.mode === 'test' || snap.mode === 'local') && snap.upcomingJunction) {
+    // Prosta vožnja po offline/sprotno naloženih ploščicah: pametni odcep
+    if (snap.mode === 'local' && snap.upcomingJunction) {
       const j = snap.upcomingJunction;
       const alt = j.altOptions[0];
-      const key = `j:${j.nodeId}:${j.mainOption.edgeId}:${alt?.edgeId ?? ''}:${Math.round(j.distanceMeters / 10)}:${source}`;
-      if (this.lastJunctionKey === key) return;
-      this.lastJunctionKey = key;
+      const key = `j:${j.nodeId}:${Math.round(j.distanceMeters / 10)}`;
+      if (this.lastContextKey === key) return;
+      this.lastContextKey = key;
 
       card.className = `context-card${alt?.isDescent ? ' junction-alert' : ''}`;
       const mainSummary = j.mainOption.isDescent
@@ -510,22 +517,6 @@ export class HudView {
         : `${j.mainOption.label}: do vrha ${formatDistanceShort(
             j.mainOption.remainingDistMeters
           )} (+${Math.round(j.mainOption.remainingGainMeters)} m)`;
-
-      const dirArrow = (dir: 'straight' | 'left' | 'right') =>
-        dir === 'left' ? '↰' : dir === 'right' ? '↱' : '↑';
-
-      const buttonsHtml =
-        source === 'sim' && alt
-          ? `
-            <div class="context-actions">
-              <button class="branch-btn ${j.mainOption.isSelected ? 'selected' : ''}" data-node="${j.nodeId}" data-edge="${j.mainOption.edgeId}" type="button">
-                ${dirArrow(j.mainOption.turnDirection)} ${j.mainOption.label}
-              </button>
-              <button class="branch-btn ${alt.isDescent ? 'descent-opt' : ''} ${alt.isSelected ? 'selected' : ''}" data-node="${j.nodeId}" data-edge="${alt.edgeId}" type="button">
-                ${dirArrow(alt.turnDirection)} ${alt.isDescent ? 'Zavij dol' : alt.label}
-              </button>
-            </div>`
-          : '';
 
       card.innerHTML = `
         <div class="context-top">
@@ -535,26 +526,15 @@ export class HudView {
           </div>
           <span class="context-badge tabular">${formatDistanceShort(j.distanceMeters)}</span>
         </div>
-        ${buttonsHtml}
       `;
-
-      card.querySelectorAll<HTMLButtonElement>('.branch-btn').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const nodeId = btn.dataset.node;
-          const edgeId = btn.dataset.edge;
-          if (nodeId && edgeId) {
-            this.callbacks.onBranchSelect(nodeId, edgeId);
-          }
-        });
-      });
       return;
     }
 
-    // Način B: GPX klanec indeks (npr. Klanec 2/5)
+    // GPX ali načrtovana pot A -> B
     if (snap.mode === 'gpx') {
-      const key = `gpx:${snap.activeClimbIndex}:${snap.totalClimbs}:${snap.climbName}`;
-      if (this.lastJunctionKey === key) return;
-      this.lastJunctionKey = key;
+      const key = `gpx:${snap.activeClimbIndex}:${snap.totalClimbs}:${snap.climbName}:${Math.round(snap.remainingDistMeters / 20)}`;
+      if (this.lastContextKey === key) return;
+      this.lastContextKey = key;
 
       card.className = 'context-card';
       const badge =
@@ -575,8 +555,8 @@ export class HudView {
             <div class="context-main-text">${snap.climbName}</div>
             <div class="context-sub-text">${
               snap.activeClimbIndex > 0
-                ? `Do konca klanca ${formatDistanceShort(snap.remainingDistMeters)} (+${Math.round(snap.remainingGainMeters)} m)`
-                : 'Skok na naslednji klanec je na voljo v spodnji vrstici.'
+                ? `Do dejanskega vrha ${formatDistanceShort(snap.remainingDistMeters)} (+${Math.round(snap.remainingGainMeters)} m)`
+                : 'Sledi navigaciji na zemljevidu'
             }</div>
           </div>
           <span class="context-badge tabular">${badge}</span>
@@ -585,20 +565,16 @@ export class HudView {
       return;
     }
 
-    // Brez prihajajočega odcepa v načinih A/C
-    const key = `free:${snap.climbName}:${snap.status}`;
-    if (this.lastJunctionKey === key) return;
-    this.lastJunctionKey = key;
+    // Prosta vožnja brez prihajajočega odcepa
+    const key = `free:${snap.climbName}:${snap.status}:${tileStats.roadTileCount}`;
+    if (this.lastContextKey === key) return;
+    this.lastContextKey = key;
     card.className = 'context-card';
     card.innerHTML = `
       <div class="context-top">
         <div>
           <div class="context-main-text">${snap.climbName}</div>
-          <div class="context-sub-text">${
-            snap.mode === 'local'
-              ? 'Offline lokalni graf · ni prihajajočih odcepov v 1,5 km'
-              : 'Ni prihajajočih odcepov v naslednjih 1,5 km'
-          }</div>
+          <div class="context-sub-text">Vse ceste + gozdne poti · ${tileStats.roadTileCount} shranjenih ploščic</div>
         </div>
         <span class="context-badge">${snap.status === 'climb' ? 'VZPON' : snap.status === 'descent' ? 'SPUST' : 'RAVNINA'}</span>
       </div>
