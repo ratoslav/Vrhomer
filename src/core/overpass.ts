@@ -73,7 +73,7 @@ export async function fetchRoadTileFromOverpass(
   const query = `
 [out:json][timeout:35];
 (
-  way["highway"~"^(primary|secondary|tertiary|unclassified|residential|track|cycleway|path)$"](${bbox});
+  way["highway"~"^(primary|secondary|tertiary|unclassified|residential|service|track|cycleway|path|footway|steps)$"](${bbox});
 );
 out body;
 >;
@@ -122,8 +122,9 @@ out skel qt;
       const tags = el.tags ?? {};
       const highway = tags.highway ?? 'unclassified';
 
-      // Izloči izrazito neprevozne pešpoti / stopnice.
-      if (tags.bicycle === 'no' && highway === 'path') continue;
+      // Izloči zasebne dovoze in parkirne pasove na parkiriščih, obdrži pa vse pešpoti in servisne ceste (npr. Streliška pot).
+      if (tags.access === 'private' && highway === 'service') continue;
+      if (tags.service === 'parking_aisle' || tags.service === 'driveway') continue;
 
       let oneway: 'yes' | '-1' | 'no' = 'no';
       if (tags.oneway === 'yes' || tags.oneway === '1' || tags.oneway === 'true') {

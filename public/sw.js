@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vrhomer-v4';
+const CACHE_NAME = 'vrhomer-v5';
 const APP_SHELL = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (event) => {

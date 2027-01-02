@@ -43,7 +43,11 @@ function getHighwayStyle(highway: string): { width: number; color: string; dashe
       return { width: 2.2, color: '#0ea5e9', dashed: true };
     case 'track':
       return { width: 2.0, color: '#78624b', dashed: true };
+    case 'service':
+      return { width: 1.9, color: '#334155' };
     case 'path':
+    case 'footway':
+    case 'steps':
       return { width: 1.5, color: '#6b5b49', dashed: true };
     default:
       return { width: 1.8, color: '#2d3748' };

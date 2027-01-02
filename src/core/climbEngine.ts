@@ -82,7 +82,11 @@ function getHighwayPriority(highway: string): number {
       return 3;
     case 'track':
       return 2;
+    case 'service':
+      return 2;
     case 'path':
+    case 'footway':
+    case 'steps':
       return 1;
     default:
       return 1;

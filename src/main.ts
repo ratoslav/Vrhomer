@@ -1248,7 +1248,7 @@ class CyclingComputerApp {
             ${this.wakeLock.isActive() ? '☀ Zaslon ostane buden' : 'Aktiviraj Wake Lock'}
           </button>
         </div>
-        <div class="status-note">Vrhomer v2.0 · AWS Terrarium DEM (~14 m) · 5×5 km ploščice · brez surove GPS višine (coords.altitude).</div>
+        <div class="status-note">Vrhomer v2.1 · AWS Terrarium DEM (~14 m) · 5×5 km ploščice (vključno s pešpotmi) · brez surove GPS višine.</div>
       </div>
     `;
 
